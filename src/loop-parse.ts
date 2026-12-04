@@ -218,7 +218,8 @@ export function cronToNextFire(cronExpr: string, fromDate: Date = new Date()): D
   const now = new Date(fromDate);
   now.setSeconds(0, 0);
   const deadlineMs = now.getTime() + MAX_CRON_SEARCH_MINUTES * 60_000;
-  now.setTime(now.getTime() + 60_000);
+  // Advance via local calendar minutes (matching prior setMinutes semantics across DST fall-back).
+  now.setMinutes(now.getMinutes() + 1);
 
   while (now.getTime() <= deadlineMs) {
     if (!parsed.months[now.getMonth() + 1]) {
@@ -238,7 +239,9 @@ export function cronToNextFire(cronExpr: string, fromDate: Date = new Date()): D
     const nextMin = parsed.nextMinute[curMin]!;
     if (nextMin === curMin) return now;
     if (nextMin > curMin) {
-      now.setTime(now.getTime() + (nextMin - curMin) * 60_000);
+      const before = now.getTime();
+      now.setMinutes(nextMin);
+      if (now.getTime() <= before) now.setTime(before + (nextMin - curMin) * 60_000);
       continue;
     }
     advanceToNextHour(now);
