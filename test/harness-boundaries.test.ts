@@ -7,6 +7,10 @@ const boundaries = JSON.parse(readFileSync(resolve(import.meta.dirname, "fixture
   id: string; boundary: string; file: string; title: string; invariant: string;
 }[];
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 describe("harness regression inventory", () => {
   it("keeps unique, nonempty invariant identifiers", () => {
     expect(boundaries.length).toBeGreaterThan(0);
@@ -21,7 +25,11 @@ describe("harness regression inventory", () => {
   it.each(boundaries)("$id references an existing executable regression", ({ file, title }) => {
     expect(file).toMatch(/^test\/[\w/-]+\.test\.ts$/);
     const source = readFileSync(resolve(root, file), "utf8");
-    // This checks traceability, not whether the referenced regression passes.
-    expect(source).toContain(`"${title}"`);
+    // Require an active (uncommented, unskipped) test declaration rather than a raw substring match.
+    const activeTest = new RegExp(
+      `(?:^|\\n)[ \\t]*(?:it|test)(?:\\.each\\([^\\n]*\\))?\\(\\s*"${escapeRegExp(title)}"`,
+    );
+    expect(source).toMatch(activeTest);
+    expect(source).not.toMatch(/(?:^|\n)[ \t]*(?:describe|it|test)\.skip\(/);
   });
 });

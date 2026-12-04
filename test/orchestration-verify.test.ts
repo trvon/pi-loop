@@ -1,7 +1,7 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { MAX_ORCHESTRATION_VERIFY_OUTPUT_CHARS } from "../src/orchestration-reducer.js";
 import { createSubagentOrchestrationRuntime } from "../src/runtime/subagent-orchestration-runtime.js";
 import { runVerifyCommand, type VerifyRequest } from "../src/runtime/verify-runner.js";
@@ -140,6 +140,7 @@ describe("orchestration verifier runtime", () => {
 
 describe("verify command runner", () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-loop-verify-"));
+  afterAll(() => { rmSync(cwd, { recursive: true, force: true }); });
   const run = (command: string, timeoutMs?: number, signal = new AbortController().signal) => runVerifyCommand({ command, cwd, signal, timeoutMs });
 
   it("passes only on exit 0 and keeps a bounded output tail", async () => {
@@ -241,6 +242,7 @@ describe("review regressions: verifier runtime", () => {
 
 describe("review regressions: verify command runner", () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-loop-verify-r-"));
+  afterAll(() => { rmSync(cwd, { recursive: true, force: true }); });
   const run = (command: string, timeoutMs?: number) => runVerifyCommand({ command, cwd, signal: new AbortController().signal, timeoutMs });
 
   it("R4: settles on shell exit even when a background child keeps stdio open", async () => {
@@ -255,7 +257,8 @@ describe("review regressions: verify command runner", () => {
     try {
       expect(await run("[ 1 -eq 1 ] && echo ok")).toMatchObject({ passed: true, exitCode: 0 });
     } finally {
-      process.env.SHELL = previous;
+      if (previous === undefined) delete process.env.SHELL;
+      else process.env.SHELL = previous;
     }
   });
 

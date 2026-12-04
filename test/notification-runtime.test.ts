@@ -420,7 +420,15 @@ describe("notification runtime session boundary", () => {
 
   it("acknowledges durable orchestration wake state only after message delivery", async () => {
     const { pi, sentMessages } = createMockPi();
-    const delivered = vi.fn();
+    const events: string[] = [];
+    const originalSend = pi.sendMessage;
+    pi.sendMessage = ((message: any, options: any) => {
+      events.push("send");
+      return originalSend(message, options);
+    }) as typeof pi.sendMessage;
+    const delivered = vi.fn(() => {
+      events.push("ack");
+    });
     const runtime = createNotificationRuntime({
       pi,
       hasPendingTasks: vi.fn(async () => 0),
@@ -458,6 +466,44 @@ describe("notification runtime session boundary", () => {
     expect(sentMessages[0].message.content).toContain("Progress: 1/1 complete · 0 reserved");
     expect(sentMessages[0].message.content).not.toContain("requires parent attention");
     expect(delivered).toHaveBeenCalledWith({ loopId: "7", orchestrationWakeSequence: 3 });
+    expect(events).toEqual(["send", "ack"]);
+  });
+
+  it("does not acknowledge durable orchestration wake state when sendMessage throws", async () => {
+    const { pi } = createMockPi();
+    pi.sendMessage = vi.fn(() => {
+      throw new Error("send failed");
+    }) as unknown as typeof pi.sendMessage;
+    const delivered = vi.fn();
+    const runtime = createNotificationRuntime({
+      pi,
+      hasPendingTasks: vi.fn(async () => 0),
+      cleanDoneTasks: vi.fn(async () => {}),
+      getHasPendingMessages: () => false,
+      onLoopNotificationDelivered: delivered,
+    });
+    const orchestration = createOrchestrationState(
+      { goal: "Parallel review", work: [{ prompt: "Inspect API", agentType: "Explore" }] },
+      { sessionId: "s", runtimeId: "r", generation: 0 },
+      100,
+    );
+    orchestration.status = "completed";
+    orchestration.work[0]!.status = "completed";
+    orchestration.pendingWake = { reason: "completed", sequence: 4, createdAt: 101 };
+
+    runtime.syncRuntimeState({ agentRunning: false, hasPendingMessages: false });
+    await expect(
+      runtime.queueOrDeliverNotification({
+        loopId: "7",
+        prompt: "Parallel review",
+        trigger: { type: "dynamic" },
+        timestamp: 102,
+        recurring: true,
+        orchestration,
+        orchestrationWakeSequence: 4,
+      }),
+    ).rejects.toThrow("send failed");
+    expect(delivered).not.toHaveBeenCalled();
   });
 
   it("drops a buffered orchestration wake after controller expiry", async () => {

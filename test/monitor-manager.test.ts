@@ -47,6 +47,7 @@ describe("MonitorManager", () => {
   }
 
   afterEach(async () => {
+    vi.useRealTimers();
     for (const m of manager.list()) {
       if (m.status === "running") await manager.stop(m.id);
     }
