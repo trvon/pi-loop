@@ -93,4 +93,87 @@ describe("cron properties", () => {
       propertyOptions(),
     );
   });
+
+  it("matches a minute-by-minute reference oracle across lists, ranges, steps, and weekdays", () => {
+    const fieldChoice = (min: number, max: number) =>
+      fc.oneof(
+        fc.constant("*"),
+        fc.integer({ min, max }).map(String),
+        fc.integer({ min: 2, max: Math.max(2, Math.min(12, max - min + 1)) }).map((step) => `*/${step}`),
+        fc.tuple(fc.integer({ min, max }), fc.integer({ min, max })).map(([a, b]) => {
+          const [lo, hi] = a <= b ? [a, b] : [b, a];
+          return `${lo}-${hi}`;
+        }),
+        fc.uniqueArray(fc.integer({ min, max }), { minLength: 2, maxLength: 3 }).map((vals) => vals.join(",")),
+      );
+    const matchesField = (field: string, value: number, min: number, max: number): boolean => {
+      for (const part of field.split(",")) {
+        if (part === "*") return true;
+        if (part.includes("/")) {
+          const [range = "", stepStr = ""] = part.split("/");
+          const step = Number.parseInt(stepStr, 10);
+          const [lo, hi] = range === "*" ? [min, max] : range.split("-").map((s) => Number.parseInt(s, 10)) as [number, number];
+          for (let v = lo; v <= hi; v += step) if (v === value) return true;
+        } else if (part.includes("-")) {
+          const [lo, hi] = part.split("-").map((s) => Number.parseInt(s, 10)) as [number, number];
+          if (value >= lo && value <= hi) return true;
+        } else if (Number.parseInt(part, 10) === value) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    fc.assert(
+      fc.property(
+        fieldChoice(0, 59),
+        fieldChoice(0, 23),
+        fc.constantFrom("*", "1", "15", "1-15", "*/5"),
+        fc.constantFrom("*", "1", "2", "1-6", "*/3"),
+        fieldChoice(0, 6),
+        fc.date({ min: new Date(2026, 0, 1), max: new Date(2028, 11, 31), noInvalidDate: true }),
+        (minF, hourF, dayF, monthF, dowF, from) => {
+          const expr = `${minF} ${hourF} ${dayF} ${monthF} ${dowF}`;
+          let actual: Date | undefined;
+          try {
+            actual = cronToNextFire(expr, from);
+          } catch (error) {
+            expect(error instanceof Error ? error.message : String(error)).toContain("No matching time found");
+          }
+          const probe = new Date(from);
+          probe.setSeconds(0, 0);
+          if (!actual) {
+            // Confirm no day within the 366-day horizon satisfies month + day + weekday.
+            for (let dayOffset = 0; dayOffset <= 366; dayOffset++) {
+              const check = new Date(probe.getTime() + dayOffset * 86_400_000);
+              const dayMatches = matchesField(monthF, check.getMonth() + 1, 1, 12)
+                && matchesField(dayF, check.getDate(), 1, 31)
+                && matchesField(dowF, check.getDay(), 0, 6);
+              if (dayOffset > 0 && dayOffset < 366) expect(dayMatches).toBe(false);
+            }
+            return;
+          }
+          let expected: Date | undefined;
+          // Bound oracle to the actual delta so the property stays fast while proving
+          // no earlier matching minute was skipped by the jump logic.
+          const maxSteps = Math.round((actual.getTime() - probe.getTime()) / 60_000);
+          for (let i = 1; i <= maxSteps; i++) {
+            probe.setTime(probe.getTime() + 60_000);
+            if (
+              matchesField(minF, probe.getMinutes(), 0, 59)
+              && matchesField(hourF, probe.getHours(), 0, 23)
+              && matchesField(dayF, probe.getDate(), 1, 31)
+              && matchesField(monthF, probe.getMonth() + 1, 1, 12)
+              && matchesField(dowF, probe.getDay(), 0, 6)
+            ) {
+              expected = new Date(probe);
+              break;
+            }
+          }
+          expect(actual.getTime()).toBe(expected?.getTime());
+        },
+      ),
+      propertyOptions(100),
+    );
+  });
 });
