@@ -138,9 +138,21 @@ describe("orchestration verifier runtime", () => {
   });
 });
 
+function removeTempDir(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (error) {
+    // On Windows, a recently killed or backgrounded verify child can still hold cwd briefly.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform !== "win32" || (code !== "EBUSY" && code !== "EPERM" && code !== "ENOTEMPTY")) {
+      throw error;
+    }
+  }
+}
+
 describe("verify command runner", () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-loop-verify-"));
-  afterAll(() => { rmSync(cwd, { recursive: true, force: true }); });
+  afterAll(() => { removeTempDir(cwd); });
   const run = (command: string, timeoutMs?: number, signal = new AbortController().signal) => runVerifyCommand({ command, cwd, signal, timeoutMs });
 
   it("passes only on exit 0 and keeps a bounded output tail", async () => {
@@ -242,7 +254,7 @@ describe("review regressions: verifier runtime", () => {
 
 describe("review regressions: verify command runner", () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-loop-verify-r-"));
-  afterAll(() => { rmSync(cwd, { recursive: true, force: true }); });
+  afterAll(() => { removeTempDir(cwd); });
   const run = (command: string, timeoutMs?: number) => runVerifyCommand({ command, cwd, signal: new AbortController().signal, timeoutMs });
 
   it("R4: settles on shell exit even when a background child keeps stdio open", async () => {
