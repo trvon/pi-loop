@@ -6,6 +6,13 @@
 
 * **tasks:** register the native task tools at `session_start` instead of six seconds after startup. A prompt sent inside that window used to go out with the pre-registration tool set, and the next request carried four more tools plus their prompt guidelines, so the request prefix changed once per session and every provider-side prompt cache missed (a full ~22k-token re-prefill on llama-server). The timer stays as a backstop and an external `pi-tasks` that answered the startup ping still wins.
 
+## [0.8.3](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.2...pi-loop-v0.8.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **monitor,property:** cancel retention prune timers on shutdown and tighten property coverage ([301ed88](https://github.com/trvon/pi-loop/commit/301ed88c691c8bdac2a5359cd1f8a8fe56dd9f72))
+
 ## [0.8.2](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.1...pi-loop-v0.8.2) (2026-11-20)
 
 
