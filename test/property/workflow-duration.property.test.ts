@@ -17,8 +17,15 @@ function parse(label: string): { value: number; unit: keyof typeof UNIT_MS; ms: 
 const duration = fc.oneof(
   fc.integer({ min: 0, max: 120_000 }),
   fc.integer({ min: 0, max: 400 * 86_400_000 }),
-  // Unit boundaries are where rounding spills into the next unit.
-  fc.constantFrom(60_000, 3_600_000, 86_400_000).chain((edge) => fc.integer({ min: edge - 1_000, max: edge + 1_000 })),
+  // Rounding carry points and unit boundaries where values spill into the next unit.
+  fc.constantFrom(
+    [59_500, 1_000] as const,
+    [60_000, 1_000] as const,
+    [3_570_000, 5_000] as const,
+    [3_600_000, 5_000] as const,
+    [84_600_000, 60_000] as const,
+    [86_400_000, 60_000] as const,
+  ).chain(([edge, radius]) => fc.integer({ min: edge - radius, max: edge + radius })),
 );
 
 describe("compact workflow duration properties", () => {

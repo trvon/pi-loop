@@ -22,10 +22,20 @@ function run(ceiling: number, samples: Array<{ msPerToken: number; outputTokens:
     const evidence = { outcome: "completed" as const, result: "ok", attempt: item.attempt, durationMs: item.msPerToken * item.outputTokens, outputTokens: item.outputTokens, toolUses: item.toolUses };
     const before = window;
     const signal = classifySettlement(evidence, window);
-    const requestedAt = item.dispatchedBeforeLastCut && window.recoverAt !== undefined ? window.recoverAt : at - 1;
+    const requestedAt = item.dispatchedBeforeLastCut && before.recoverAt !== undefined ? before.recoverAt : at - 1;
     window = observeDelay(applyAckSignal(window, signal, ceiling, { at, requestedAt }), evidence);
     signals.push(signal);
     expect(validateAckWindow(structuredClone(window), ceiling)).toBe(true);
+    if (signal === "delayed_ack") {
+      // A sample inside an already reported slow run never grows the window or changes ssthresh.
+      expect(window.cwnd).toBe(before.cwnd);
+      expect(window.ssthresh).toBe(before.ssthresh);
+    }
+    if (signal === "congestion" && before.recoverAt !== undefined && requestedAt <= before.recoverAt) {
+      // NewReno same-window absorption: work dispatched before the last cut cannot trigger a second cut.
+      expect(window.cwnd).toBe(before.cwnd);
+      expect(window.ssthresh).toBe(before.ssthresh);
+    }
     for (const key of Object.keys(before.delayFloors ?? {}) as DelayClass[]) {
       expect(window.delayFloors![key]!).toBeLessThanOrEqual(before.delayFloors![key]!);
     }
@@ -53,8 +63,6 @@ describe("delay signal properties", () => {
           reported.delete(sampleClass);
         }
       });
-      // A sample inside an already reported run never grows the window.
-      expect(signals.filter((signal) => signal === "delayed_ack").length).toBeLessThanOrEqual(samples.length);
     }), propertyOptions());
   });
 

@@ -190,7 +190,12 @@ nativeIt("records normal native gate-body completion separately from cancellatio
 }, 15_000);
 
 nativeIt("models bounded generated POSIX producer patterns without trusting their exit markers", async () => {
-  const options = { ...propertyOptions(8, 64), seed: Number.parseInt(process.env.FC_SEED ?? "155921", 10), interruptAfterTimeLimit: 120_000 };
+  const baseOptions = propertyOptions(8, 64);
+  const options = {
+    ...baseOptions,
+    ...(process.env.FC_NUM_RUNS === undefined && process.env.FC_SEED === undefined ? { seed: 155921 } : {}),
+    interruptAfterTimeLimit: 120_000,
+  };
   const requestedRuns = Number.parseInt(process.env.FC_NUM_RUNS ?? "8", 10);
   if (requestedRuns > options.numRuns) console.warn(`monitor-native: capped ${requestedRuns} requested runs to ${options.numRuns}`);
   const observations: Awaited<ReturnType<typeof runNative>>[] = [];

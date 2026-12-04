@@ -181,67 +181,71 @@ describe("monitor manager lifecycle properties", () => {
         const { pi, emittedEvents } = createMockPi();
         const { child, close, isClosed } = createControllableChild();
         const manager = new MonitorManager(pi, () => child);
-        const entry = manager.create("cmd", "property", 0);
-        const completions: Array<{ calls: number }> = [];
-        const terminals: Array<{ calls: number }> = [];
-        const stops: Array<Promise<boolean>> = [];
-        let settledStatus: MonitorEntry["status"] | undefined;
-        let reaped = false;
+        try {
+          const entry = manager.create("cmd", "property", 0);
+          const completions: Array<{ calls: number }> = [];
+          const terminals: Array<{ calls: number }> = [];
+          const stops: Array<Promise<boolean>> = [];
+          let settledStatus: MonitorEntry["status"] | undefined;
+          let reaped = false;
 
-        for (const action of actions) {
-          switch (action) {
-            case "stdout":
-              child.stdout?.emit("data", Buffer.from("line\n"));
-              break;
-            case "stderr":
-              child.stderr?.emit("data", Buffer.from("warn\n"));
-              break;
-            case "closeOk":
-              close(0);
-              break;
-            case "closeFail":
-              close(1);
-              break;
-            case "closeSignal":
-              close(null, "SIGKILL");
-              break;
-            case "error":
-              child.emit("error", new Error("spawn failed"));
-              reaped = true;
-              break;
-            case "stop":
-              stops.push(manager.stop(entry.id));
-              break;
-            case "onComplete": {
-              const record = { calls: 0 };
-              if (manager.onComplete(entry.id, () => { record.calls++; })) completions.push(record);
-              break;
+          for (const action of actions) {
+            switch (action) {
+              case "stdout":
+                child.stdout?.emit("data", Buffer.from("line\n"));
+                break;
+              case "stderr":
+                child.stderr?.emit("data", Buffer.from("warn\n"));
+                break;
+              case "closeOk":
+                close(0);
+                break;
+              case "closeFail":
+                close(1);
+                break;
+              case "closeSignal":
+                close(null, "SIGKILL");
+                break;
+              case "error":
+                child.emit("error", new Error("spawn failed"));
+                reaped = true;
+                break;
+              case "stop":
+                stops.push(manager.stop(entry.id));
+                break;
+              case "onComplete": {
+                const record = { calls: 0 };
+                if (manager.onComplete(entry.id, () => { record.calls++; })) completions.push(record);
+                break;
+              }
+              case "onTerminal": {
+                const record = { calls: 0 };
+                if (manager.onTerminal(entry.id, () => { record.calls++; })) terminals.push(record);
+                break;
+              }
             }
-            case "onTerminal": {
-              const record = { calls: 0 };
-              if (manager.onTerminal(entry.id, () => { record.calls++; })) terminals.push(record);
-              break;
-            }
+            await settleMicrotasks();
+
+            const status = manager.get(entry.id)?.status;
+            if (status !== "running") settledStatus ??= status;
+            if (settledStatus) expect(status).toBe(settledStatus);
+            for (const record of [...completions, ...terminals]) expect(record.calls).toBeLessThanOrEqual(1);
           }
-          await settleMicrotasks();
 
-          const status = manager.get(entry.id)?.status;
-          if (status !== "running") settledStatus ??= status;
-          if (settledStatus) expect(status).toBe(settledStatus);
-          for (const record of [...completions, ...terminals]) expect(record.calls).toBeLessThanOrEqual(1);
-        }
+          await Promise.all(stops);
+          const finished = emittedEvents.filter((event) => event.name === "monitor:finished");
+          expect(finished).toHaveLength(settledStatus ? 1 : 0);
+          if (settledStatus === "completed" || settledStatus === "error") {
+            for (const record of completions) expect(record.calls).toBe(1);
+          }
+          if (settledStatus && (reaped || isClosed())) {
+            for (const record of terminals) expect(record.calls).toBe(1);
+          }
 
-        await Promise.all(stops);
-        const finished = emittedEvents.filter((event) => event.name === "monitor:finished");
-        expect(finished).toHaveLength(settledStatus ? 1 : 0);
-        if (settledStatus === "completed" || settledStatus === "error") {
-          for (const record of completions) expect(record.calls).toBe(1);
+          if (!settledStatus) await manager.stop(entry.id);
+        } finally {
+          await manager.shutdown();
         }
-        if (settledStatus && (reaped || isClosed())) {
-          for (const record of terminals) expect(record.calls).toBe(1);
-        }
-
-        if (!settledStatus) await manager.stop(entry.id);
       }),
       propertyOptions(),
     );

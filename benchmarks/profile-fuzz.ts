@@ -36,9 +36,19 @@ const NATIVE_CONTROLS = [
 export const GLOBAL_MAXIMUM_RUNS = 1000;
 export const MAX_OUTPUT_BYTES = 1024 * 1024;
 
+const MIN_INT32 = -2_147_483_648;
+const MAX_INT32 = 2_147_483_647;
+
 function positiveInteger(name: string, value: string): number {
   if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1) throw new Error(`${name} must be a positive safe integer`);
   return Number(value);
+}
+
+function signedInt32(name: string, value: string): number {
+  if (!/^-?[0-9]+$/.test(value)) throw new Error(`${name} must be a 32-bit signed integer`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < MIN_INT32 || parsed > MAX_INT32) throw new Error(`${name} must be a 32-bit signed integer`);
+  return parsed;
 }
 
 export function parseProfileArgs(args: string[]) {
@@ -50,7 +60,7 @@ export function parseProfileArgs(args: string[]) {
   if (!values.suite || !Object.hasOwn(SUITES, values.suite)) throw new Error(`Unknown suite: ${values.suite}`);
   const suite = values.suite as Suite;
   const requestedRuns = positiveInteger("--runs", values.runs ?? "100");
-  const seed = positiveInteger("--seed", values.seed ?? "130363");
+  const seed = signedInt32("--seed", values.seed ?? "130363");
   const timeoutMs = positiveInteger("--timeout-ms", values["timeout-ms"] ?? "600000");
   if (timeoutMs > 600000) throw new Error("--timeout-ms must not exceed 600000");
   if (!values.out) throw new Error("--out must not be empty");
@@ -152,7 +162,10 @@ export function runChild(plan: ChildPlan, timeoutMs: number, spawnChild: typeof 
     } catch (cause) { error = String(cause); finish(null, null); return; }
     child.stdout?.on("data", (chunk: Buffer) => { if (!done) stdout.add(chunk); });
     child.stderr?.on("data", (chunk: Buffer) => { if (!done) stderr.add(chunk); });
-    child.on("error", cause => { error = cause.message; });
+    child.on("error", cause => {
+      error = cause.message;
+      if (child.pid === undefined) finish(null, null);
+    });
     child.on("close", (code, signal) => finish(code, signal));
     const terminate = (signal: NodeJS.Signals) => {
       try {

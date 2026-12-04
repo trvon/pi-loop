@@ -18,11 +18,16 @@ describe("opt-in fuzz profiling feature", () => {
     expect(() => profileText(value, Buffer.byteLength(expected) - 1)).toThrow(/exceeds/);
     expect(() => profileText(undefined)).toThrow(/absent/);
   });
-  it("uses strict positive safe integers, bounded runs and explicit replay selection", () => {
+  it("uses strict positive runs, signed 32-bit seeds, bounded runs and explicit replay selection", () => {
     expect(parseProfileArgs([])).toMatchObject({ suite: "monitor-runtime", requestedRuns: 100, runs: 100, seed: 130363, timeoutMs: 600000 });
     for (const bad of ["0", "-1", "1.2", "3x", "1e3", "Infinity", "9007199254740992", "", " 3"]) {
       expect(() => parseProfileArgs(["--runs", bad])).toThrow();
-      expect(() => parseProfileArgs(["--seed", bad])).toThrow();
+    }
+    for (const badSeed of ["1.2", "3x", "1e3", "Infinity", "2147483648", "-2147483649", "9007199254740992", "", " 3"]) {
+      expect(() => parseProfileArgs([`--seed=${badSeed}`])).toThrow();
+    }
+    for (const validSeed of [0, -1, -2147483648, 2147483647]) {
+      expect(parseProfileArgs([`--seed=${validSeed}`]).seed).toBe(validSeed);
     }
     expect(() => parseProfileArgs(["--suite", "../../other"])).toThrow();
     expect(() => parseProfileArgs(["--unknown"])).toThrow();
@@ -146,6 +151,7 @@ describe("opt-in fuzz profiling feature", () => {
 
   it("preserves primary failed output and child status through reporting errors in unique owned runs", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fuzz-profile-cli-"));
+    vi.stubEnv("PI_LOOP_TEST_SECRET", "SECRET_SENTINEL");
     try {
       const options = parseProfileArgs(["--out", dir, "--runs", "3"]);
       const runChild = async () => ({ exitCode: 1, signal: null, error: null, timedOut: false, wallTimeMs: 4, stdout: "original assertion trace", stderr: "primary failure", stdoutBytes: 24, stderrBytes: 15, stdoutTruncated: false, stderrTruncated: false, stdoutSHA256: "raw", stderrSHA256: "raw", resourceCoverage: "worker-only; coordinator CPU/RSS unknown" });
@@ -157,8 +163,11 @@ describe("opt-in fuzz profiling feature", () => {
       expect(first.errors.join(" ")).toContain("reporting failed");
       expect(readFileSync(join(first.artifactDir, "stdout.log"), "utf8")).toBe("original assertion trace");
       expect(readFileSync(join(first.artifactDir, "stderr.log"), "utf8")).toBe("primary failure");
-      expect(JSON.stringify(first)).not.toContain("SECRET");
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      expect(JSON.stringify(first)).not.toContain("SECRET_SENTINEL");
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("links raw campaign and reporter hashes independently of their JSON validity", async () => {

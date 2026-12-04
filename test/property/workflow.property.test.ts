@@ -218,36 +218,82 @@ describe("workflow properties", () => {
     );
   });
 
-  it("never exceeds generated max-attempt limits", () => {
+  it("rejects in-place active-state edits and fails closed on stale revision/sequence CAS", () => {
+    type Step = "transition" | "add_and_redirect" | "revise_active" | "stale_revision";
     fc.assert(
-      fc.property(fc.integer({ min: 1, max: 50 }), fc.integer({ min: 0, max: 100 }), (limit, attempts) => {
-        const limited: WorkflowDefinition = {
-          version: 1,
-          initialState: "retry",
-          states: {
-            retry: { prompt: "retry", on: { again: "retry" }, maxAttempts: limit },
-          },
-        };
-        let run = createWorkflowRun(limited, 0);
-        let applied = 0;
+      fc.property(
+        fc.array(fc.constantFrom<Step>("transition", "add_and_redirect", "revise_active", "stale_revision"), { minLength: 1, maxLength: 30 }),
+        (steps) => {
+          const actor = { sessionId: "property-session", runtimeId: "property-runtime" };
+          let run = createWorkflowRun(definition, 0, actor);
+          let addedCount = 0;
 
-        for (let index = 0; index < attempts; index++) {
-          const result = transitionWorkflowRun(run, { outcome: "again" }, index + 1);
-          if (!result.applied) {
-            expect(result.failure).toMatchObject({
-              code: "target_exhausted",
-              maxAttempts: limit,
-              targetState: "retry",
-            });
-            continue;
-          }
-          applied++;
-          run = result.run;
-        }
+          steps.forEach((step, index) => {
+            const at = index + 1;
+            const before = structuredClone(run);
 
-        expect(applied).toBe(Math.min(attempts, Math.max(0, limit - 1)));
-        expect(run.attemptsByState.retry).toBe(Math.min(limit, attempts + 1));
-      }),
+            if (step === "transition") {
+              const result = transitionWorkflowRun(run, { outcome: "next", actor }, at);
+              const target = run.definition.states[run.currentState]?.on?.next;
+              expect(result.applied).toBe(Boolean(target));
+              if (result.applied) run = result.run;
+              else expect(run).toEqual(before);
+              return;
+            }
+
+            if (step === "revise_active") {
+              // Active instructions are never mutated in place via revise_state.
+              const rejected = reviseWorkflowRun(run, {
+                expectedRevision: run.definitionRevision,
+                expectedState: run.currentState,
+                expectedTransitionSeq: run.transitionSeq,
+                reason: "Attempt illegal in-place edit",
+                changes: [{ op: "revise_state", stateId: run.currentState, prompt: `illegal ${at}` }],
+                actor,
+              }, at);
+              expect(rejected.applied).toBe(false);
+              expect(run).toEqual(before);
+              return;
+            }
+
+            if (step === "stale_revision") {
+              const stale = reviseWorkflowRun(run, {
+                expectedRevision: run.definitionRevision - 1,
+                expectedState: run.currentState,
+                expectedTransitionSeq: run.transitionSeq,
+                reason: "Stale revision CAS",
+                changes: [{ op: "revise_state", stateId: run.currentState === "left" ? "right" : "left", prompt: `stale ${at}` }],
+                actor,
+              }, at);
+              expect(stale.applied).toBe(false);
+              expect(run).toEqual(before);
+              return;
+            }
+
+            const newStateId = `step-${++addedCount}`;
+            const previousNext = run.definition.states[run.currentState]?.on?.next ?? run.currentState;
+            const revised = reviseWorkflowRun(run, {
+              expectedRevision: run.definitionRevision,
+              expectedState: run.currentState,
+              expectedTransitionSeq: run.transitionSeq,
+              reason: `Add ${newStateId}`,
+              changes: [
+                { op: "add_state", stateId: newStateId, state: { prompt: `work ${newStateId}`, on: { next: previousNext, finish: "done" } } },
+                { op: "redirect_transition", from: run.currentState, outcome: "next", expectedTo: previousNext, to: newStateId },
+              ],
+              actor,
+            }, at);
+            expect(revised.applied, revised.applied ? undefined : revised.error).toBe(true);
+            if (revised.applied) {
+              expect(revised.run.definitionRevision).toBe(before.definitionRevision + 1);
+              expect(revised.run.activeExecution).toEqual(before.activeExecution);
+              expect(revised.run.revisionHistory).toHaveLength(before.revisionHistory.length + 1);
+              expect(run).toEqual(before);
+              run = revised.run;
+            }
+          });
+        },
+      ),
       propertyOptions(),
     );
   });
