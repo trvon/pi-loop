@@ -58,8 +58,10 @@ describe("orchestration reducer properties", () => {
                 });
                 const shouldApply = state.status === "active" && !hasUncertain && countsBefore.active < concurrency;
                 expect(requested.applied).toBe(shouldApply);
-                if (!requested.applied && hasUncertain && state.status === "active") {
-                  expect(requested.reason).toBe("termination_unconfirmed");
+                if (!requested.applied && hasUncertain) {
+                  expect(requested.reason).toBe(
+                    state.status === "active" ? "termination_unconfirmed" : "controller_not_active",
+                  );
                 }
                 if (requested.applied) {
                   state = requested.state;

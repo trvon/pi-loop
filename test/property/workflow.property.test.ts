@@ -219,10 +219,10 @@ describe("workflow properties", () => {
   });
 
   it("rejects in-place active-state edits and fails closed on stale revision/sequence CAS", () => {
-    type Step = "transition" | "add_and_redirect" | "revise_active" | "stale_revision";
+    type Step = "transition" | "add_and_redirect" | "revise_active" | "stale_revision" | "stale_sequence";
     fc.assert(
       fc.property(
-        fc.array(fc.constantFrom<Step>("transition", "add_and_redirect", "revise_active", "stale_revision"), { minLength: 1, maxLength: 30 }),
+        fc.array(fc.constantFrom<Step>("transition", "add_and_redirect", "revise_active", "stale_revision", "stale_sequence"), { minLength: 1, maxLength: 30 }),
         (steps) => {
           const actor = { sessionId: "property-session", runtimeId: "property-runtime" };
           let run = createWorkflowRun(definition, 0, actor);
@@ -265,7 +265,21 @@ describe("workflow properties", () => {
                 changes: [{ op: "revise_state", stateId: run.currentState === "left" ? "right" : "left", prompt: `stale ${at}` }],
                 actor,
               }, at);
-              expect(stale.applied).toBe(false);
+              expect(stale).toMatchObject({ applied: false, failure: { code: "revision_conflict" } });
+              expect(run).toEqual(before);
+              return;
+            }
+
+            if (step === "stale_sequence") {
+              const stale = reviseWorkflowRun(run, {
+                expectedRevision: run.definitionRevision,
+                expectedState: run.currentState,
+                expectedTransitionSeq: run.transitionSeq - 1,
+                reason: "Stale sequence CAS",
+                changes: [{ op: "revise_state", stateId: run.currentState === "left" ? "right" : "left", prompt: `stale-seq ${at}` }],
+                actor,
+              }, at);
+              expect(stale).toMatchObject({ applied: false, failure: { code: "run_conflict" } });
               expect(run).toEqual(before);
               return;
             }

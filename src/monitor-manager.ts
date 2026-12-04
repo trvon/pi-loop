@@ -30,6 +30,7 @@ export { EXIT_CLOSE_GRACE_MS } from "./process-tree.js";
 
 export class MonitorManager {
   private processes = new Map<string, MonitorProcess>();
+  private pruneTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private nextId = 1;
   private onChange: (() => void) | undefined;
   private spawnFn: SpawnFn;
@@ -174,8 +175,11 @@ export class MonitorManager {
   // Retain terminal state long enough for a completion wake to inspect it.
   private schedulePrune(id: string): void {
     if (this.shuttingDown) return;
+    const existing = this.pruneTimers.get(id);
+    if (existing) clearTimeout(existing);
     // unref so a pending prune never keeps a one-shot (`pi -p`) process alive.
     const timer = setTimeout(() => {
+      this.pruneTimers.delete(id);
       if (this.shuttingDown) return;
       this.applyReducerEvent({
         type: "MONITOR_PRUNED",
@@ -187,6 +191,7 @@ export class MonitorManager {
       });
     }, MONITOR_RETENTION_MS);
     timer.unref?.();
+    this.pruneTimers.set(id, timer);
   }
 
   create(command: string, description?: string, timeout = 300000): MonitorEntry {
@@ -370,6 +375,8 @@ export class MonitorManager {
     if (this.shutdownPromise) return this.shutdownPromise;
 
     this.shuttingDown = true;
+    for (const timer of this.pruneTimers.values()) clearTimeout(timer);
+    this.pruneTimers.clear();
     const processes = Array.from(this.processes.values());
     for (const bp of processes) {
       this.clearDeadline(bp);

@@ -969,6 +969,18 @@ describe("MonitorManager", () => {
     }
   });
 
+  it("cancels scheduled retention prune timers on shutdown", async () => {
+    vi.useFakeTimers();
+    const child = createMockChildProcess({ exitCode: 0 });
+    manager = new MonitorManager(pi, createSequentialSpawn(child));
+    manager.create("echo ok", "prune cleanup", 0);
+    child.emit("close", 0, null);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await manager.shutdown();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.skipIf(process.platform === "win32")("shuts down the shell's background child process", async () => {
     const child = startBackgroundChild(0);
 

@@ -16,12 +16,18 @@ describe("workflow graph warning properties", () => {
     fc.assert(fc.property(fc.array(stateSpec, { minLength: 2, maxLength: 8 }), (specs) => {
       const ids = specs.map((_, i) => `s${i}`);
       const states: WorkflowDefinition["states"] = {};
-      // Keep every state reachable from s0 (required by workflow validation) while allowing
-      // arbitrary s0 self-loops, terminal states, and varied non-initial outgoing edges.
+      // Keep every state reachable from s0 via a chain through preceding nonterminal states
+      // (so terminals can sit behind attempt-bounded nonterminals and exercise exhausted_route).
+      const chainParent = new Map<number, number>();
+      let lastNonTerminal = 0;
+      for (let i = 1; i < ids.length; i++) {
+        chainParent.set(i, lastNonTerminal);
+        if (!specs[i]!.terminal) lastNonTerminal = i;
+      }
       const adjacency = specs.map((spec, from) =>
         spec.terminal && from > 0
           ? ids.map(() => false)
-          : ids.map((_, to) => (from === 0 && to !== 0) || (spec.mask & (1 << to)) !== 0),
+          : ids.map((_, to) => chainParent.get(to) === from || (spec.mask & (1 << to)) !== 0),
       );
       for (const [i, id] of ids.entries()) {
         const spec = specs[i]!;
