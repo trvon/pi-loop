@@ -143,13 +143,27 @@ describe("cron properties", () => {
           const probe = new Date(from);
           probe.setSeconds(0, 0);
           if (!actual) {
-            // Confirm no day within the 366-day horizon satisfies month + day + weekday.
-            for (let dayOffset = 0; dayOffset <= 366; dayOffset++) {
-              const check = new Date(probe.getTime() + dayOffset * 86_400_000);
-              const dayMatches = matchesField(monthF, check.getMonth() + 1, 1, 12)
-                && matchesField(dayF, check.getDate(), 1, 31)
-                && matchesField(dowF, check.getDay(), 0, 6);
-              if (dayOffset > 0 && dayOffset < 366) expect(dayMatches).toBe(false);
+            // Confirm no minute in the full bounded 366-day horizon satisfies all 5 fields.
+            const startMs = probe.getTime();
+            const deadlineMs = startMs + 366 * 24 * 60 * 60_000;
+            const dayCursor = new Date(startMs);
+            dayCursor.setHours(0, 0, 0, 0);
+            while (dayCursor.getTime() <= deadlineMs) {
+              const dayMatches = matchesField(monthF, dayCursor.getMonth() + 1, 1, 12)
+                && matchesField(dayF, dayCursor.getDate(), 1, 31)
+                && matchesField(dowF, dayCursor.getDay(), 0, 6);
+              if (dayMatches) {
+                for (let hour = 0; hour < 24; hour++) {
+                  if (!matchesField(hourF, hour, 0, 23)) continue;
+                  for (let minute = 0; minute < 60; minute++) {
+                    if (!matchesField(minF, minute, 0, 59)) continue;
+                    const candidate = new Date(dayCursor.getFullYear(), dayCursor.getMonth(), dayCursor.getDate(), hour, minute, 0, 0);
+                    const ts = candidate.getTime();
+                    expect(ts <= startMs || ts > deadlineMs).toBe(true);
+                  }
+                }
+              }
+              dayCursor.setDate(dayCursor.getDate() + 1);
             }
             return;
           }
