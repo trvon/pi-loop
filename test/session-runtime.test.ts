@@ -362,16 +362,17 @@ describe("session-runtime heartbeat lifecycle", () => {
     expect(shutdownMonitors).toHaveBeenCalledOnce();
     expect(shutdownOrchestrations).toHaveBeenCalledOnce();
     expect(recreateSessionStore).not.toHaveBeenCalled();
-    expect(setSessionId).not.toHaveBeenCalledWith("session-b");
+    expect(setSessionId).not.toHaveBeenCalled();
 
     resolveOrchestrations();
     await Promise.resolve();
     expect(recreateSessionStore).not.toHaveBeenCalled();
+    expect(setSessionId).not.toHaveBeenCalled();
 
     resolveMonitors();
     await switching;
     expect(recreateSessionStore).toHaveBeenCalledOnce();
-    expect(setSessionId).toHaveBeenCalledWith("session-b");
+    expect(setSessionId.mock.calls).toEqual([[undefined], ["session-b"]]);
     expect(events.indexOf("monitors:done")).toBeLessThan(events.indexOf("recreateStore"));
     expect(events.indexOf("orchestrations:done")).toBeLessThan(events.indexOf("recreateStore"));
   });
