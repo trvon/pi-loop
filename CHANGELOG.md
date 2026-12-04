@@ -6,6 +6,22 @@
 
 * **tasks:** register the native task tools at `session_start` instead of six seconds after startup. A prompt sent inside that window used to go out with the pre-registration tool set, and the next request carried four more tools plus their prompt guidelines, so the request prefix changed once per session and every provider-side prompt cache missed (a full ~22k-token re-prefill on llama-server). The timer stays as a backstop and an external `pi-tasks` that answered the startup ping still wins.
 
+## [0.8.4](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.3...pi-loop-v0.8.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* **cron:** preserve local setMinutes DST fall-back behavior and full-horizon no-result oracle ([963ab3c](https://github.com/trvon/pi-loop/commit/963ab3c9141599def9409502a596cd21ee5b1cf1))
+
+
+### Performance Improvements
+
+* **cron:** pre-parse cron fields and jump non-matching calendar units ([c376a73](https://github.com/trvon/pi-loop/commit/c376a73c8d2b54ae3c0157dbb1143e65a2ea33b1))
+* land cron, orchestration, and reducer optimizations ([#235](https://github.com/trvon/pi-loop/issues/235)-[#237](https://github.com/trvon/pi-loop/issues/237)) on master ([9e44127](https://github.com/trvon/pi-loop/commit/9e441274bb34ca06514476aa1e755e1c63944cca))
+* **orchestration:** single-pass counts, lazy cloning, and structural sharing ([f716fc9](https://github.com/trvon/pi-loop/commit/f716fc94ea7a20128b61b9f614f733fcb42df0f8))
+* **reducers:** defer cloning on rejected loop/prune paths and skip redundant revision/workflow work ([1015777](https://github.com/trvon/pi-loop/commit/10157775e2abd3d515c4bc823f935b23fda98960))
+* **reducers:** defer cloning on rejected loop/prune paths and skip redundant revision/workflow work ([f271e39](https://github.com/trvon/pi-loop/commit/f271e39720f933480879888d1999345760a1cc84))
+
 ## [0.8.3](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.2...pi-loop-v0.8.3) (2026-12-04)
 
 
