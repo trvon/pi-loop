@@ -229,7 +229,9 @@ describe("subagent orchestration runtime", () => {
     await h.runtime.pump();
     expect(spawnCalls(h.rpc)).toHaveLength(1);
     expect(h.store.get(h.entry.id)?.orchestration?.work[0]).toMatchObject({ status: "uncertain", attemptCount: 1 });
-    expect(h.rpc.mock.calls).toContainEqual(["subagents:rpc:stop", { agentId: "agent-1" }, 1_000]);
+    expect(h.rpc.mock.calls.filter(([channel]) => channel === "subagents:rpc:stop")).toEqual([
+      ["subagents:rpc:stop", { agentId: "agent-1" }, 1_000],
+    ]);
     expect(h.rpc.mock.calls.filter(([channel]) => channel === "subagents:rpc:consume")).toEqual([]);
     h.runtime.dispose();
   });
