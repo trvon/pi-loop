@@ -261,7 +261,6 @@ export function reduceLoopState(state: LoopReducerState, event: LoopReducerEvent
     };
   }
 
-  const next = cloneState(state);
   const loop: LoopEntry = { ...current };
   let workflowRevision: WorkflowRevisionSummary | undefined;
 
@@ -461,6 +460,7 @@ export function reduceLoopState(state: LoopReducerState, event: LoopReducerEvent
     loop.updatedAt = event.at;
   }
 
+  const next = cloneState(state);
   next.loopsById[id] = loop;
   const payload: PersistLoopPayload = { loop };
   if (workflowRevision) payload.workflowRevision = workflowRevision;

@@ -61,38 +61,106 @@ function parseCronNumber(input: string, min: number, max: number): number | unde
   return value >= min && value <= max ? value : undefined;
 }
 
-function isValidCronField(field: string, min: number, max: number): boolean {
-  return field.split(",").every((part) => {
-    const [base, step, extra] = part.split("/");
-    if (extra !== undefined || base === undefined) return false;
-    if (step !== undefined && (parseCronNumber(step, 1, max - min + 1) === undefined)) return false;
-    if (base === "*") return true;
+const CRON_FIELD_RANGES = [
+  [0, 59],
+  [0, 23],
+  [1, 31],
+  [1, 12],
+  [0, 6],
+] as const;
+
+interface ParsedCron {
+  minutes: Uint8Array;
+  hours: Uint8Array;
+  days: Uint8Array;
+  months: Uint8Array;
+  dows: Uint8Array;
+  nextMinute: Int8Array;
+}
+
+const MAX_PARSED_CRON_CACHE = 256;
+const parsedCronCache = new Map<string, ParsedCron>();
+
+function parseCronFieldTable(field: string, min: number, max: number): Uint8Array | undefined {
+  const table = new Uint8Array(max + 1);
+  const parts = field.split(",");
+  for (const part of parts) {
+    const [base, stepStr, extra] = part.split("/");
+    if (extra !== undefined || base === undefined) return undefined;
+    let step: number | undefined;
+    if (stepStr !== undefined) {
+      step = parseCronNumber(stepStr, 1, max - min + 1);
+      if (step === undefined) return undefined;
+    }
+
+    if (base === "*") {
+      const stride = step ?? 1;
+      for (let v = min; v <= max; v += stride) table[v] = 1;
+      continue;
+    }
 
     const range = base.split("-");
-    if (range.length === 1) return step === undefined && parseCronNumber(base, min, max) !== undefined;
-    if (range.length !== 2) return false;
+    if (range.length === 1) {
+      if (step !== undefined) return undefined;
+      const single = parseCronNumber(base, min, max);
+      if (single === undefined) return undefined;
+      table[single] = 1;
+      continue;
+    }
+    if (range.length !== 2) return undefined;
 
     const start = parseCronNumber(range[0] ?? "", min, max);
     const end = parseCronNumber(range[1] ?? "", min, max);
-    return start !== undefined && end !== undefined && start <= end;
-  });
+    if (start === undefined || end === undefined || start > end) return undefined;
+    const stride = step ?? 1;
+    for (let v = start; v <= end; v += stride) table[v] = 1;
+  }
+  return table;
+}
+
+function parseCronExpression(expr: string): ParsedCron | undefined {
+  const cached = parsedCronCache.get(expr);
+  if (cached) return cached;
+
+  const fields = expr.trim().split(/\s+/);
+  if (fields.length !== 5) return undefined;
+
+  const tables: Uint8Array[] = [];
+  for (let i = 0; i < 5; i++) {
+    const field = fields[i];
+    const range = CRON_FIELD_RANGES[i];
+    if (field === undefined || range === undefined) return undefined;
+    const table = parseCronFieldTable(field, range[0], range[1]);
+    if (!table) return undefined;
+    tables.push(table);
+  }
+
+  const minutes = tables[0]!;
+  const nextMinute = new Int8Array(60);
+  let next = -1;
+  for (let m = 59; m >= 0; m--) {
+    if (minutes[m]) next = m;
+    nextMinute[m] = next;
+  }
+
+  const parsed: ParsedCron = {
+    minutes,
+    hours: tables[1]!,
+    days: tables[2]!,
+    months: tables[3]!,
+    dows: tables[4]!,
+    nextMinute,
+  };
+  if (parsedCronCache.size >= MAX_PARSED_CRON_CACHE) {
+    const oldest = parsedCronCache.keys().next().value;
+    if (oldest !== undefined) parsedCronCache.delete(oldest);
+  }
+  parsedCronCache.set(expr, parsed);
+  return parsed;
 }
 
 export function isValidCronExpression(expr: string): boolean {
-  const fields = expr.trim().split(/\s+/);
-  if (fields.length !== 5) return false;
-
-  const ranges = [
-    [0, 59],
-    [0, 23],
-    [1, 31],
-    [1, 12],
-    [0, 6],
-  ] as const;
-  return fields.every((field, index) => {
-    const range = ranges[index];
-    return range !== undefined && isValidCronField(field, range[0], range[1]);
-  });
+  return parseCronExpression(expr) !== undefined;
 }
 
 export function parseInterval(input: string): { cron: string; description: string } {
@@ -123,82 +191,63 @@ export function parseInterval(input: string): { cron: string; description: strin
   );
 }
 
-export function cronToNextFire(cronExpr: string, fromDate: Date = new Date()): Date {
-  const parts = cronExpr.trim().split(/\s+/);
-  if (!isValidCronExpression(cronExpr)) throw new Error(`Invalid cron expression: ${cronExpr}`);
+function advanceToNextHour(now: Date): void {
+  const before = now.getTime();
+  now.setHours(now.getHours() + 1, 0, 0, 0);
+  if (now.getTime() <= before) now.setTime(before + 60_000);
+}
 
-  const [minF, hourF, dayF, monthF, dowF] = parts;
-  if (
-    minF === undefined ||
-    hourF === undefined ||
-    dayF === undefined ||
-    monthF === undefined ||
-    dowF === undefined
-  ) {
-    throw new Error(`Invalid cron expression: ${cronExpr}`);
-  }
+function advanceToNextDay(now: Date): void {
+  const before = now.getTime();
+  now.setDate(now.getDate() + 1);
+  now.setHours(0, 0, 0, 0);
+  if (now.getTime() <= before) now.setTime(before + 60_000);
+}
+
+function advanceToNextMonth(now: Date): void {
+  const before = now.getTime();
+  now.setMonth(now.getMonth() + 1, 1);
+  now.setHours(0, 0, 0, 0);
+  if (now.getTime() <= before) now.setTime(before + 60_000);
+}
+
+export function cronToNextFire(cronExpr: string, fromDate: Date = new Date()): Date {
+  const parsed = parseCronExpression(cronExpr);
+  if (!parsed) throw new Error(`Invalid cron expression: ${cronExpr}`);
+
   const now = new Date(fromDate);
   now.setSeconds(0, 0);
+  const deadlineMs = now.getTime() + MAX_CRON_SEARCH_MINUTES * 60_000;
+  // Advance via local calendar minutes (matching prior setMinutes semantics across DST fall-back).
+  now.setMinutes(now.getMinutes() + 1);
 
-  for (let minutesAdvanced = 1; minutesAdvanced <= MAX_CRON_SEARCH_MINUTES; minutesAdvanced++) {
-    now.setMinutes(now.getMinutes() + 1);
+  while (now.getTime() <= deadlineMs) {
+    if (!parsed.months[now.getMonth() + 1]) {
+      advanceToNextMonth(now);
+      continue;
+    }
+    if (!parsed.days[now.getDate()] || !parsed.dows[now.getDay()]) {
+      advanceToNextDay(now);
+      continue;
+    }
+    if (!parsed.hours[now.getHours()]) {
+      advanceToNextHour(now);
+      continue;
+    }
 
-    if (!cronFieldMatches(minF, now.getMinutes(), 0, 59)) continue;
-    if (!cronFieldMatches(hourF, now.getHours(), 0, 23)) continue;
-    if (!cronFieldMatches(dayF, now.getDate(), 1, 31)) continue;
-    if (!cronFieldMatches(monthF, now.getMonth() + 1, 1, 12)) continue;
-    if (!cronFieldMatches(dowF, now.getDay(), 0, 6)) continue;
-
-    return new Date(now);
+    const curMin = now.getMinutes();
+    const nextMin = parsed.nextMinute[curMin]!;
+    if (nextMin === curMin) return now;
+    if (nextMin > curMin) {
+      const before = now.getTime();
+      now.setMinutes(nextMin);
+      if (now.getTime() <= before) now.setTime(before + (nextMin - curMin) * 60_000);
+      continue;
+    }
+    advanceToNextHour(now);
   }
 
   throw new Error(`No matching time found for cron expression: ${cronExpr}`);
-}
-
-function cronFieldMatches(field: string, value: number, fieldMin: number, fieldMax: number): boolean {
-  if (field === "*") return true;
-
-  const parts = field.split(",");
-  for (const part of parts) {
-    if (part === "*") return true;
-
-    if (part.includes("/")) {
-      const [range = "", stepStr = ""] = part.split("/");
-      const step = parseInt(stepStr, 10);
-      let rangeMin: number;
-      let rangeMax: number;
-
-      if (range === "*") {
-        rangeMin = fieldMin;
-        rangeMax = fieldMax;
-      } else if (range.includes("-")) {
-        const [minS = "", maxS = ""] = range.split("-");
-        rangeMin = parseInt(minS, 10);
-        rangeMax = parseInt(maxS, 10);
-      } else {
-        continue;
-      }
-
-      let v = rangeMin;
-      while (v <= rangeMax) {
-        if (v === value) return true;
-        v += step;
-      }
-      continue;
-    }
-
-    if (part.includes("-")) {
-      const [minS = "", maxS = ""] = part.split("-");
-      const min = parseInt(minS, 10);
-      const max = parseInt(maxS, 10);
-      if (value >= min && value <= max) return true;
-      continue;
-    }
-
-    if (parseInt(part, 10) === value) return true;
-  }
-
-  return false;
 }
 
 export function computeJitter(taskId: string, recurring: boolean, scheduleMinutes: number): number {
