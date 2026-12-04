@@ -97,14 +97,15 @@ export function reduceTaskState(state: TaskReducerState, event: TaskReducerEvent
   }
 
   if (event.type === "TASKS_PRUNED") {
-    const next = cloneState(state);
+    let next: TaskReducerState | undefined;
     const effects: TaskReducerEffect[] = [];
-    for (const [id, task] of Object.entries(next.tasksById)) {
+    for (const [id, task] of Object.entries(state.tasksById)) {
       if (task.status !== "completed" && task.status !== "closed") continue;
+      next ??= cloneState(state);
       delete next.tasksById[id];
       effects.push({ type: "DELETE_TASK", entityType: "task", entityId: id, payload: { id } });
     }
-    return { state: next, effects };
+    return { state: next ?? state, effects };
   }
 
   const id = event.payload.id;
