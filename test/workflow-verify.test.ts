@@ -79,9 +79,11 @@ describe("verified workflow transitions", () => {
     expect(workflow.lastTransition?.evidence).toContain("exit 2");
     expect(workflow.lastTransition?.evidence).toContain("3 tests failed");
 
-    await admit(store, entry.id, "done", async () => fail);
     const exhausted = await admit(store, entry.id, "done", async () => fail);
+    expect(exhausted.decision).toMatchObject({ decision: "contradicted", reason: "verify_failed" });
+    expect(exhausted.appliedOutcome).toBe("rework");
     expect(exhausted.transition?.applied).toBe(false);
+    expect(exhausted.transition?.error).toMatch(/attempt/i);
     expect(store.get(entry.id)!.workflow!.currentState).toBe("build");
   });
 
@@ -110,6 +112,42 @@ describe("verified workflow transitions", () => {
     expect(result.decision).toMatchObject({ decision: "contradicted", reason: "verify_failed" });
     expect(result.verification).toMatchObject({ passed: false, exitCode: null });
     expect(result.verification?.output).toContain("spawn EACCES");
+  });
+
+  it("fails closed on definition-revision CAS races while verify is in flight", async () => {
+    const { store, entry } = createStore({ done: { command: "npm test", onFail: "rework" } });
+    const actor = { sessionId: "session-a", runtimeId: "runtime-a" };
+    let firstRevised: ReturnType<LoopStore["reviseWorkflow"]> | undefined;
+    const revisionResult = await admit(store, entry.id, "done", async () => {
+      firstRevised = store.reviseWorkflow(entry.id, {
+        expectedRevision: 1,
+        expectedState: "build",
+        expectedTransitionSeq: 0,
+        reason: "Add extra check",
+        changes: [{ op: "revise_state", stateId: "review", prompt: "Review carefully." }],
+      }, actor);
+      return pass;
+    });
+    expect(firstRevised?.applied).toBe(true);
+    expect(revisionResult.transition?.applied).toBe(false);
+    expect(store.get(entry.id)!.workflow!.currentState).toBe("build");
+    expect(store.get(entry.id)!.workflow!.definitionRevision).toBe(2);
+
+    let secondRevised: ReturnType<LoopStore["reviseWorkflow"]> | undefined;
+    const onFailRace = await admit(store, entry.id, "done", async () => {
+      secondRevised = store.reviseWorkflow(entry.id, {
+        expectedRevision: 2,
+        expectedState: "build",
+        expectedTransitionSeq: 0,
+        reason: "Update review prompt again",
+        changes: [{ op: "revise_state", stateId: "review", prompt: "Review twice." }],
+      }, actor);
+      return fail;
+    });
+    expect(secondRevised?.applied).toBe(true);
+    expect(onFailRace.transition?.applied).toBe(false);
+    expect(store.get(entry.id)!.workflow!.currentState).toBe("build");
+    expect(store.get(entry.id)!.workflow!.definitionRevision).toBe(3);
   });
 });
 

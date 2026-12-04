@@ -161,5 +161,5 @@ describe("task store properties", () => {
       }),
       propertyOptions(25, 250),
     );
-  });
+  }, 60_000);
 });

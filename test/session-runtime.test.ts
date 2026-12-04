@@ -321,6 +321,62 @@ describe("session-runtime heartbeat lifecycle", () => {
     expect(shutdownMonitors).toHaveBeenCalledOnce();
   });
 
+  it("drains monitor and orchestration shutdown before rebinding on session_switch", async () => {
+    let resolveMonitors!: () => void;
+    let resolveOrchestrations!: () => void;
+    const events: string[] = [];
+    const shutdownMonitors = vi.fn(() => {
+      events.push("monitors:start");
+      return new Promise<void>((resolve) => {
+        resolveMonitors = () => {
+          events.push("monitors:done");
+          resolve();
+        };
+      });
+    });
+    const shutdownOrchestrations = vi.fn(() => {
+      events.push("orchestrations:start");
+      return new Promise<void>((resolve) => {
+        resolveOrchestrations = () => {
+          events.push("orchestrations:done");
+          resolve();
+        };
+      });
+    });
+    const recreateSessionStore = vi.fn(() => {
+      events.push("recreateStore");
+    });
+    const setSessionId = vi.fn((id: string) => {
+      events.push(`setSessionId:${id}`);
+    });
+    const { drive } = setup({
+      getLoopScope: () => "session",
+      shutdownMonitors,
+      shutdownOrchestrations,
+      recreateSessionStore,
+      setSessionId,
+    });
+
+    const switching = drive("session_switch", "session-b");
+    await Promise.resolve();
+    expect(shutdownMonitors).toHaveBeenCalledOnce();
+    expect(shutdownOrchestrations).toHaveBeenCalledOnce();
+    expect(recreateSessionStore).not.toHaveBeenCalled();
+    expect(setSessionId).not.toHaveBeenCalled();
+
+    resolveOrchestrations();
+    await Promise.resolve();
+    expect(recreateSessionStore).not.toHaveBeenCalled();
+    expect(setSessionId).not.toHaveBeenCalled();
+
+    resolveMonitors();
+    await switching;
+    expect(recreateSessionStore).toHaveBeenCalledOnce();
+    expect(setSessionId.mock.calls).toEqual([[undefined], ["session-b"]]);
+    expect(events.indexOf("monitors:done")).toBeLessThan(events.indexOf("recreateStore"));
+    expect(events.indexOf("orchestrations:done")).toBeLessThan(events.indexOf("recreateStore"));
+  });
+
   it("does not pump a newly rebound scheduler after shutdown during task lookup", async () => {
     let resolvePending: (() => void) | undefined;
     let notifyPendingLookup: (() => void) | undefined;

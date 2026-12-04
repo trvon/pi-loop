@@ -18,13 +18,20 @@ function applyChecked(state: OrchestrationState, event: OrchestrationEvent): Orc
 
 describe("orchestration reducer properties", () => {
   it("is deterministic, immutable, bounded, and never retries uncertain work", () => {
+    type Action = "dispatch" | "completed" | "failed" | "uncertain";
+    const action = fc.oneof(
+      { weight: 5, arbitrary: fc.constant<Action>("dispatch") },
+      { weight: 3, arbitrary: fc.constant<Action>("completed") },
+      { weight: 2, arbitrary: fc.constant<Action>("failed") },
+      { weight: 1, arbitrary: fc.constant<Action>("uncertain") },
+    );
     fc.assert(
       fc.property(
         fc.integer({ min: 1, max: 8 }),
         fc.integer({ min: 1, max: 4 }),
         fc.integer({ min: 1, max: 3 }),
-        fc.array(fc.constantFrom<"completed" | "failed" | "uncertain">("completed", "failed", "uncertain"), { minLength: 1, maxLength: 30 }),
-        (workCount, concurrency, maxAttempts, outcomes) => {
+        fc.array(action, { minLength: 1, maxLength: 40 }),
+        (workCount, concurrency, maxAttempts, actions) => {
           let state = createOrchestrationState({
             goal: "property batch",
             work: Array.from({ length: workCount }, (_, index) => ({ prompt: `work ${index + 1}` })),
@@ -32,50 +39,79 @@ describe("orchestration reducer properties", () => {
             maxAttempts,
           }, owner, 0);
           let at = 1;
+          const uncertainAttempts = new Map<string, number>();
 
-          for (const outcome of outcomes) {
-            const item = state.work.find((candidate) => candidate.status === "pending");
-            if (!item || state.status !== "active") break;
-            const dispatchId = `dispatch-${at}`;
-            state = applyChecked(state, {
-              type: "dispatch_requested",
-              at: at++,
-              expected: { revision: state.revision, ownerRuntimeId: owner.runtimeId, generation: owner.generation },
-              workId: item.id,
-              dispatchId,
-            });
-            const agentId = `agent-${at}`;
-            state = applyChecked(state, {
-              type: "dispatch_bound",
-              at: at++,
-              expected: { revision: state.revision, ownerRuntimeId: owner.runtimeId, generation: owner.generation },
-              workId: item.id,
-              dispatchId,
-              agentId,
-            });
-            state = outcome === "uncertain"
-              ? applyChecked(state, {
-                  type: "dispatch_uncertain",
+          for (const step of actions) {
+            const expected = { revision: state.revision, ownerRuntimeId: owner.runtimeId, generation: owner.generation };
+            if (step === "dispatch") {
+              const item = state.work.find((candidate) => candidate.status === "pending");
+              if (item) {
+                const countsBefore = getOrchestrationCounts(state);
+                const hasUncertain = state.work.some((candidate) => candidate.status === "uncertain");
+                const dispatchId = `dispatch-${at}`;
+                const requested = applyOrchestrationEvent(state, {
+                  type: "dispatch_requested",
                   at: at++,
-                  expected: { revision: state.revision, ownerRuntimeId: owner.runtimeId, generation: owner.generation },
+                  expected,
                   workId: item.id,
                   dispatchId,
-                  error: "ambiguous",
-                })
-              : applyChecked(state, {
-                  type: "dispatch_settled",
-                  at: at++,
-                  expected: { revision: state.revision, ownerRuntimeId: owner.runtimeId, generation: owner.generation },
-                  agentId,
-                  outcome,
-                  result: outcome === "completed" ? "done" : undefined,
-                  error: outcome === "failed" ? "failed" : undefined,
                 });
+                const shouldApply = state.status === "active" && !hasUncertain && countsBefore.active < concurrency;
+                expect(requested.applied).toBe(shouldApply);
+                if (!requested.applied && hasUncertain) {
+                  expect(requested.reason).toBe(
+                    state.status === "active" ? "termination_unconfirmed" : "controller_not_active",
+                  );
+                }
+                if (requested.applied) {
+                  state = requested.state;
+                  const agentId = `agent-${at}`;
+                  state = applyChecked(state, {
+                    type: "dispatch_bound",
+                    at: at++,
+                    expected: { revision: state.revision, ownerRuntimeId: owner.runtimeId, generation: owner.generation },
+                    workId: item.id,
+                    dispatchId,
+                    agentId,
+                  });
+                }
+              }
+            } else {
+              const activeItem = state.work.find((candidate) => candidate.status === "active");
+              const dispatch = activeItem?.dispatches.at(-1);
+              if (activeItem && dispatch) {
+                if (step === "uncertain") {
+                  state = applyChecked(state, {
+                    type: "dispatch_uncertain",
+                    at: at++,
+                    expected,
+                    workId: activeItem.id,
+                    dispatchId: dispatch.dispatchId,
+                    error: "ambiguous",
+                  });
+                  uncertainAttempts.set(activeItem.id, state.work.find((candidate) => candidate.id === activeItem.id)!.attemptCount);
+                } else if (dispatch.agentId) {
+                  state = applyChecked(state, {
+                    type: "dispatch_settled",
+                    at: at++,
+                    expected,
+                    agentId: dispatch.agentId,
+                    outcome: step,
+                    result: step === "completed" ? "done" : undefined,
+                    error: step === "failed" ? "failed" : undefined,
+                  });
+                }
+              }
+            }
 
             const counts = getOrchestrationCounts(state);
             expect(counts.active).toBeLessThanOrEqual(concurrency);
             expect(state.work.every((candidate) => candidate.attemptCount <= maxAttempts)).toBe(true);
-            expect(state.work.filter((candidate) => candidate.status === "uncertain").every((candidate) => candidate.attemptCount === candidate.dispatches.length)).toBe(true);
+            for (const [id, recordedAttempts] of uncertainAttempts) {
+              const item = state.work.find((candidate) => candidate.id === id)!;
+              expect(item.status).toBe("uncertain");
+              expect(item.attemptCount).toBe(recordedAttempts);
+            }
           }
         },
       ),
@@ -178,10 +214,18 @@ describe("orchestration reducer properties", () => {
 
   it("holds capacity while verifying, settles each verification once, and never makes verifying work uncertain", () => {
     type Step = "fill" | "complete" | "pass" | "fail" | "adopt" | "cancel";
+    const stepArb = fc.oneof(
+      { weight: 4, arbitrary: fc.constant<Step>("fill") },
+      { weight: 4, arbitrary: fc.constant<Step>("complete") },
+      { weight: 3, arbitrary: fc.constant<Step>("pass") },
+      { weight: 3, arbitrary: fc.constant<Step>("fail") },
+      { weight: 2, arbitrary: fc.constant<Step>("adopt") },
+      { weight: 1, arbitrary: fc.constant<Step>("cancel") },
+    );
     fc.assert(fc.property(
       fc.integer({ min: 1, max: 10 }),
       fc.integer({ min: 1, max: 3 }),
-      fc.array(fc.constantFrom<Step>("fill", "complete", "pass", "fail", "adopt", "cancel"), { minLength: 1, maxLength: 50 }),
+      fc.array(stepArb, { minLength: 1, maxLength: 50 }),
       (workCount, maxAttempts, steps) => {
         let state = createOrchestrationState({
           goal: "verify property",
@@ -195,8 +239,11 @@ describe("orchestration reducer properties", () => {
         for (const step of steps) {
           if (step === "fill") {
             for (const item of state.work.filter((candidate) => candidate.status === "pending")) {
+              const capacity = getOrchestrationCapacity(state);
+              const activeBefore = getOrchestrationCounts(state).active;
               const dispatchId = `d${at}`;
               const requested = applyOrchestrationEvent(state, { type: "dispatch_requested", at: at++, expected: expected(), workId: item.id, dispatchId });
+              expect(requested.applied).toBe(state.status === "active" && activeBefore < capacity);
               if (!requested.applied) break;
               state = requested.state;
               state = applyChecked(state, { type: "dispatch_bound", at: at++, expected: expected(), workId: item.id, dispatchId, agentId: `a${dispatchId}` });
@@ -226,6 +273,7 @@ describe("orchestration reducer properties", () => {
             state = applyChecked(state, { type: "cancelled", at: at++, expected: expected() });
             expect(state.work.flatMap((item) => item.dispatches).some((d) => d.status === "verifying")).toBe(false);
           }
+          expect(getOrchestrationCounts(state).active).toBeLessThanOrEqual(getOrchestrationCapacity(state));
           const verifyingItems = state.work.filter((item) => item.dispatches.at(-1)?.status === "verifying");
           expect(verifyingItems.every((item) => item.status === "active")).toBe(true);
           expect(validatePersistedOrchestration(structuredClone(state))).toEqual(state);

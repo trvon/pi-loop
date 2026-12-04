@@ -208,7 +208,7 @@ describe("progress panel properties", () => {
     );
   });
 
-  it("holds at most one open overlay across arbitrary sync, mode, and rebind sequences", () => {
+  it("holds at most one open overlay across arbitrary sync, mode, and rebind sequences", async () => {
     const step = fc.oneof(
       input.map((snapshot) => ({ kind: "sync" as const, snapshot })),
       fc.constant({ kind: "sync" as const, snapshot: { loops: [], tasks: [], now: PANEL_NOW } }),
@@ -216,7 +216,7 @@ describe("progress panel properties", () => {
       fc.integer({ min: 0, max: 2 }).map((index) => ({ kind: "rebind" as const, index })),
       fc.constant({ kind: "hostClose" as const }),
     );
-    fc.assert(
+    await fc.assert(
       fc.asyncProperty(fc.array(step, { maxLength: 40 }), async (steps) => {
         const open = new Set<() => void>();
         const uis = [0, 1, 2].map(() => ({

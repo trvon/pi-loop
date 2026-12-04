@@ -35,8 +35,6 @@ describe("bounded review campaign reference policy", () => {
     const evidence = complete();
     evidence.partitions = evidence.partitions.map((p) => ({ ...p, outcome }));
     expect(evaluateReviewCampaign(policy, evidence).status).toBe("incomplete");
-    // Counterexample to filtering null worker results before counting a dry round.
-    expect([null, null].filter(Boolean)).toEqual([]);
   });
 
   it.each(["missing", "duplicate", "stale", "undeclared"])("rejects %s partition evidence", (kind) => {

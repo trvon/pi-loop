@@ -24,6 +24,7 @@ const actions = ["restart", "claim", "boundary", "next", "reissue", "pause", "re
 const command = fc.record({
   action: fc.constantFrom(...actions),
   previous: fc.boolean(),
+  foreignSession: fc.boolean(),
   seconds: fc.integer({ min: 60, max: 3600 }),
   edge: fc.constantFrom(-1, 0, 1),
 });
@@ -35,11 +36,11 @@ function bytes(path: string) {
 
 describe("file-backed workflow restart sequence properties", () => {
   it("preserves ownership/CAS on reload and permits eligible recovery without resetting work", () => {
-    const options = { ...propertyOptions(25, 1000), seed: propertyOptions(25, 1000).seed ?? 0x5eed };
+    const options = propertyOptions(25, 1000);
     const coverage: Record<string, number> = {};
     let completed = 0;
     console.log(JSON.stringify({ campaign: "workflow-restart", runs: options.numRuns, seed: options.seed ?? "generated", maxCommands: 32, limits: "Store-level fresh actors; no OS death, UI, monitor, lifetime/cap exhaustion or automatic effects" }));
-    fc.assert(fc.property(fc.array(command, { minLength: 8, maxLength: 32 }), (commands) => {
+    const details = fc.check(fc.property(fc.array(command, { minLength: 8, maxLength: 32 }), (commands) => {
       const dir = mkdtempSync(join(tmpdir(), "pi-loop-restart-property-"));
       const path = join(dir, "loops.json");
       let now = Date.UTC(2026, 0, 1);
@@ -57,7 +58,9 @@ describe("file-backed workflow restart sequence properties", () => {
       let lease: Lease | undefined = { actor, acquiredAt: now, heartbeatAt: now, expiresAt: now + 1800000, attempt: 1 };
       const identity = (): Identity => ({ currentState: state, transitionSeq: sequence, definitionRevision: revision, activeExecutionId: executionId });
       let captured = identity();
-      const owns = (caller: WorkflowRuntimeActor) => !!lease && lease.actor.runtimeId === caller.runtimeId && lease.expiresAt > now;
+      const sameActor = (left: WorkflowRuntimeActor, right: WorkflowRuntimeActor) =>
+        left.sessionId === right.sessionId && left.runtimeId === right.runtimeId;
+      const owns = (caller: WorkflowRuntimeActor) => !!lease && sameActor(lease.actor, caller) && lease.expiresAt > now;
       const advanced = () => {
         state = state === "left" ? "right" : "left";
         sequence++;
@@ -94,16 +97,16 @@ describe("file-backed workflow restart sequence properties", () => {
           switch (op.action) {
             case "restart":
               previous = actor;
-              actor = { sessionId: "same-session", runtimeId: `runtime-${++runtime}` };
+              actor = { sessionId: op.foreignSession ? `session-${++runtime}` : "same-session", runtimeId: `runtime-${++runtime}` };
               store = new LoopStore(path);
               expect(bytes(path)).toEqual(before);
               break;
             case "claim": {
-              const allowed = !lease || lease.expiresAt <= now || lease.actor.runtimeId === caller.runtimeId;
+              const allowed = !lease || lease.expiresAt <= now || sameActor(lease.actor, caller);
               const result = store.claimWorkflowExecution("1", caller, op.seconds);
               expect(result.claimed).toBe(allowed);
               if (allowed) {
-                const same: boolean = lease?.actor.runtimeId === caller.runtimeId;
+                const same: boolean = !!lease && sameActor(lease.actor, caller);
                 lease = { actor: caller, acquiredAt: same ? lease!.acquiredAt : now, heartbeatAt: now, expiresAt: now + op.seconds * 1000, attempt: same ? lease!.attempt : (lease?.attempt ?? 0) + 1 };
               } else expect(bytes(path)).toEqual(before);
               coverage[allowed ? "claim-accepted" : "claim-denied"] = (coverage[allowed ? "claim-accepted" : "claim-denied"] ?? 0) + 1;
@@ -178,8 +181,27 @@ describe("file-backed workflow restart sequence properties", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     }), options);
-    const report = { campaign: "workflow-restart", options, requestedRuns: process.env.FC_NUM_RUNS ?? 25, maximumRuns: 1000, completed, coverage, maxCommands: 32, maximumWallTimeMs: 600000, limits: "Store-level reload only; OS kill and session recovery tested separately. No monitor recovery, external-effect replay, lifetime/cap exhaustion." };
+    const error = details.failed ? (details.errorInstance instanceof Error ? details.errorInstance.stack : String(details.errorInstance)) : undefined;
+    const report = {
+      campaign: "workflow-restart",
+      options,
+      requestedRuns: process.env.FC_NUM_RUNS ?? 25,
+      maximumRuns: 1000,
+      completed,
+      numRuns: details.numRuns,
+      numShrinks: details.numShrinks,
+      seed: details.seed,
+      failed: details.failed,
+      counterexamplePath: details.counterexamplePath,
+      counterexample: details.counterexample,
+      error,
+      coverage,
+      maxCommands: 32,
+      maximumWallTimeMs: 600000,
+      limits: "Store-level reload only; OS kill and session recovery tested separately. No monitor recovery, external-effect replay, lifetime/cap exhaustion.",
+    };
     console.log(JSON.stringify(report));
     if (process.env.PI_LOOP_RESTART_FUZZ_REPORT) writeFileSync(process.env.PI_LOOP_RESTART_FUZZ_REPORT, JSON.stringify(report, null, 2));
+    expect(details.failed, error).toBe(false);
   }, 600000);
 });

@@ -73,6 +73,35 @@ describe("orchestration status surfaces", () => {
         const store = new LoopStore();
         const status = statusLine(store);
         const model = new Map<string, string>();
+        const owner = { sessionId: "s", runtimeId: "r", generation: 1 };
+        let at = 1;
+        const settleViaStore = (id: string, to: Settled): void => {
+          const current = store.get(id)?.orchestration;
+          if (!current) return;
+          const expected = () => ({ revision: store.get(id)!.orchestration!.revision, ownerRuntimeId: owner.runtimeId, generation: owner.generation });
+          if (to === "cancelled") {
+            expect(store.mutateOrchestration(id, { type: "cancelled", at: at++, expected: expected() }).applied).toBe(true);
+            store.pause(id, "orchestration_settlement", "batch settled");
+            return;
+          }
+          if (to === "needs_attention") {
+            const first = current.work[0]!;
+            const dispatchId = `d-${id}-${at}`;
+            expect(store.mutateOrchestration(id, { type: "dispatch_requested", at: at++, expected: expected(), workId: first.id, dispatchId }).applied).toBe(true);
+            expect(store.mutateOrchestration(id, { type: "dispatch_uncertain", at: at++, expected: expected(), workId: first.id, dispatchId, error: "ambiguous" }).applied).toBe(true);
+            store.pause(id, "orchestration_settlement", "batch settled");
+            return;
+          }
+          for (const item of current.work) {
+            if (item.status !== "pending") continue;
+            const dispatchId = `d-${id}-${item.id}-${at}`;
+            const agentId = `a-${id}-${item.id}-${at}`;
+            expect(store.mutateOrchestration(id, { type: "dispatch_requested", at: at++, expected: expected(), workId: item.id, dispatchId }).applied).toBe(true);
+            expect(store.mutateOrchestration(id, { type: "dispatch_bound", at: at++, expected: expected(), workId: item.id, dispatchId, agentId }).applied).toBe(true);
+            expect(store.mutateOrchestration(id, { type: "dispatch_settled", at: at++, expected: expected(), agentId, outcome: "completed", result: "done" }).applied).toBe(true);
+          }
+          store.pause(id, "orchestration_settlement", "batch settled");
+        };
         try {
           for (const step of ops) {
             const ids = [...model.keys()];
@@ -81,18 +110,15 @@ describe("orchestration status surfaces", () => {
               if (model.size >= 25) continue;
               const entry = store.create({ type: "dynamic" }, "Swarm", {
                 recurring: true,
-                orchestration: { owner: { sessionId: "s", runtimeId: "r", generation: 1 }, definition: { goal: "Swarm", work: [{ prompt: "A" }, { prompt: "B" }] } },
+                orchestration: { owner, definition: { goal: "Swarm", work: [{ prompt: "A" }, { prompt: "B" }] } },
               });
               model.set(entry.id, "active");
             } else if (ids.length > 0) {
               const id = ids[step.pick % ids.length]!;
               if (step.kind === "delete") {
-                store.delete(id);
-                model.delete(id);
+                if (store.delete(id)) model.delete(id);
               } else if (model.get(id) === "active") {
-                const entry = store.list().find((candidate) => candidate.id === id)!;
-                entry.orchestration!.status = step.to;
-                store.pause(id, "orchestration_settlement", "batch settled");
+                settleViaStore(id, step.to);
                 model.set(id, step.to);
               }
             }
@@ -105,8 +131,7 @@ describe("orchestration status surfaces", () => {
           // Everything finished: nothing is left on the bar, while the results stay stored.
           for (const [id, value] of model) {
             if (!OPEN.has(value)) continue;
-            store.list().find((candidate) => candidate.id === id)!.orchestration!.status = "completed";
-            if (value === "active") store.pause(id, "orchestration_settlement", "batch settled");
+            settleViaStore(id, value === "needs_attention" ? "cancelled" : "completed");
           }
           expect(status.read()).toBeUndefined();
           expect(store.list()).toHaveLength(model.size);
