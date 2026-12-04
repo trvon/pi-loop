@@ -9,7 +9,6 @@ import type {
   OrchestrationVerification,
   OrchestrationWakeReason,
   OrchestrationWorkItem,
-  OrchestrationWorkStatus,
   WindowSeed,
 } from "./types.js";
 
@@ -190,18 +189,48 @@ function cloneUsage(usage: OrchestrationUsage | undefined): OrchestrationUsage |
   return { ...usage, tokens: usage.tokens ? { ...usage.tokens } : undefined };
 }
 
+function cloneDispatch(dispatch: OrchestrationDispatch): OrchestrationDispatch {
+  return {
+    ...dispatch,
+    usage: cloneUsage(dispatch.usage),
+    verify: dispatch.verify ? { ...dispatch.verify } : undefined,
+  };
+}
+
+function cloneItem(item: OrchestrationWorkItem): OrchestrationWorkItem {
+  return {
+    ...item,
+    dispatches: item.dispatches.map(cloneDispatch),
+  };
+}
+
+function cloneShell(state: OrchestrationState, at: number): OrchestrationState {
+  return {
+    ...state,
+    owner: { ...state.owner, leaseExpiresAt: at + ORCHESTRATION_OWNER_LEASE_MS },
+    pendingWake: state.pendingWake ? { ...state.pendingWake } : undefined,
+    window: state.window ? { ...state.window } : undefined,
+  };
+}
+
+function cloneStateWithItem(
+  state: OrchestrationState,
+  itemIndex: number,
+  at: number,
+): { next: OrchestrationState; item: OrchestrationWorkItem } {
+  const work = state.work.slice();
+  const item = cloneItem(work[itemIndex]!);
+  work[itemIndex] = item;
+  const next = cloneShell(state, at);
+  next.work = work;
+  return { next, item };
+}
+
 function cloneState(state: OrchestrationState): OrchestrationState {
   return {
     ...state,
     owner: { ...state.owner },
-    work: state.work.map((item) => ({
-      ...item,
-      dispatches: item.dispatches.map((dispatch) => ({
-        ...dispatch,
-        usage: cloneUsage(dispatch.usage),
-        verify: dispatch.verify ? { ...dispatch.verify } : undefined,
-      })),
-    })),
+    work: state.work.map(cloneItem),
     pendingWake: state.pendingWake ? { ...state.pendingWake } : undefined,
     window: state.window ? { ...state.window } : undefined,
   };
@@ -230,20 +259,20 @@ function activeDispatch(item: OrchestrationWorkItem): OrchestrationDispatch | un
     : undefined;
 }
 
-function findByAgent(state: OrchestrationState, agentId: string): { item: OrchestrationWorkItem; dispatch: OrchestrationDispatch } | undefined {
-  for (const item of state.work) {
-    const dispatch = activeDispatch(item);
-    if (dispatch?.agentId === agentId) return { item, dispatch };
+function findByAgentIndex(state: OrchestrationState, agentId: string): number {
+  for (let i = 0; i < state.work.length; i++) {
+    const dispatch = activeDispatch(state.work[i]!);
+    if (dispatch?.agentId === agentId) return i;
   }
-  return undefined;
+  return -1;
 }
 
-function findVerifying(state: OrchestrationState, agentId: string): { item: OrchestrationWorkItem; dispatch: OrchestrationDispatch } | undefined {
-  for (const item of state.work) {
-    const dispatch = item.dispatches.at(-1);
-    if (dispatch?.status === "verifying" && dispatch.agentId === agentId) return { item, dispatch };
+function findVerifyingIndex(state: OrchestrationState, agentId: string): number {
+  for (let i = 0; i < state.work.length; i++) {
+    const dispatch = state.work[i]!.dispatches.at(-1);
+    if (dispatch?.status === "verifying" && dispatch.agentId === agentId) return i;
   }
-  return undefined;
+  return -1;
 }
 
 interface SettlementInput {
@@ -476,15 +505,23 @@ export function getOrchestrationCounts(state: OrchestrationState): {
   uncertain: number;
   cancelled: number;
 } {
-  const count = (status: OrchestrationWorkStatus) => state.work.filter((item) => item.status === status).length;
-  return {
-    pending: count("pending"),
-    active: count("active"),
-    completed: count("completed"),
-    failed: count("failed"),
-    uncertain: count("uncertain"),
-    cancelled: count("cancelled"),
-  };
+  let pending = 0;
+  let active = 0;
+  let completed = 0;
+  let failed = 0;
+  let uncertain = 0;
+  let cancelled = 0;
+  for (const item of state.work) {
+    switch (item.status) {
+      case "pending": pending += 1; break;
+      case "active": active += 1; break;
+      case "completed": completed += 1; break;
+      case "failed": failed += 1; break;
+      case "uncertain": uncertain += 1; break;
+      case "cancelled": cancelled += 1; break;
+    }
+  }
+  return { pending, active, completed, failed, uncertain, cancelled };
 }
 
 export function applyOrchestrationEvent(
@@ -517,19 +554,18 @@ export function applyOrchestrationEvent(
   if (state.status === "cancelled" && event.type !== "consume_recorded" && event.type !== "cleanup_bound" && event.type !== "cancelled") return rejected(state, "controller_cancelled");
   if (state.status === "cancelled" && event.type === "cancelled") return { applied: true, state };
 
-  const next = cloneState(state);
-  next.owner.leaseExpiresAt = event.at + ORCHESTRATION_OWNER_LEASE_MS;
-
-  if (event.type === "owner_renewed") return applied(next, event.at);
+  if (event.type === "owner_renewed") return applied(cloneShell(state, event.at), event.at);
 
   if (event.type === "dispatch_requested") {
     if (state.status !== "active") return rejected(state, "controller_not_active");
     if (state.work.some((item) => item.dispatches.some((dispatch) => dispatch.status === "uncertain" || dispatch.status === "interrupted" || dispatch.status === "stopped"))) return rejected(state, "termination_unconfirmed");
-    const item = next.work.find((candidate) => candidate.id === event.workId);
-    if (!item) return rejected(state, "work_not_found");
-    if (item.status !== "pending") return rejected(state, "work_not_pending");
-    if (getOrchestrationCounts(next).active >= getOrchestrationCapacity(next)) return rejected(state, "capacity_exhausted");
-    if (chargedAttempts(item) >= next.maxAttempts) return rejected(state, "attempts_exhausted");
+    const itemIndex = state.work.findIndex((candidate) => candidate.id === event.workId);
+    if (itemIndex === -1) return rejected(state, "work_not_found");
+    const currentItem = state.work[itemIndex]!;
+    if (currentItem.status !== "pending") return rejected(state, "work_not_pending");
+    if (getOrchestrationCounts(state).active >= getOrchestrationCapacity(state)) return rejected(state, "capacity_exhausted");
+    if (chargedAttempts(currentItem) >= state.maxAttempts) return rejected(state, "attempts_exhausted");
+    const { next, item } = cloneStateWithItem(state, itemIndex, event.at);
     item.attemptCount += 1;
     item.status = "active";
     item.dispatches.push({
@@ -546,12 +582,15 @@ export function applyOrchestrationEvent(
   }
 
   if (event.type === "dispatch_bound") {
-    const item = next.work.find((candidate) => candidate.id === event.workId);
-    const dispatch = item && activeDispatch(item);
-    if (!item || !dispatch || dispatch.dispatchId !== event.dispatchId) return rejected(state, "stale_dispatch");
-    if (dispatch.status !== "spawning") return rejected(state, "dispatch_already_bound");
-    const duplicateAgent = next.work.some((candidate) => candidate.dispatches.some((candidateDispatch) => candidateDispatch.agentId === event.agentId));
+    const itemIndex = state.work.findIndex((candidate) => candidate.id === event.workId);
+    const currentItem = itemIndex === -1 ? undefined : state.work[itemIndex];
+    const currentDispatch = currentItem && activeDispatch(currentItem);
+    if (!currentItem || !currentDispatch || currentDispatch.dispatchId !== event.dispatchId) return rejected(state, "stale_dispatch");
+    if (currentDispatch.status !== "spawning") return rejected(state, "dispatch_already_bound");
+    const duplicateAgent = state.work.some((candidate) => candidate.dispatches.some((candidateDispatch) => candidateDispatch.agentId === event.agentId));
     if (duplicateAgent) return rejected(state, "duplicate_agent");
+    const { next, item } = cloneStateWithItem(state, itemIndex, event.at);
+    const dispatch = activeDispatch(item)!;
     dispatch.agentId = event.agentId;
     dispatch.status = "queued";
     dispatch.boundAt = event.at;
@@ -559,56 +598,70 @@ export function applyOrchestrationEvent(
   }
 
   if (event.type === "cleanup_bound") {
-    const item = next.work.find((candidate) => candidate.id === event.workId);
-    const dispatch = item?.dispatches.find((candidate) => candidate.dispatchId === event.dispatchId && candidate.attempt === event.attempt);
-    if (dispatch?.status !== "uncertain" || dispatch.agentId
-      || dispatch.ownerRuntimeId !== event.expected.ownerRuntimeId || dispatch.ownerGeneration !== event.expected.generation) return rejected(state, "stale_cleanup");
-    if (!event.agentId || next.work.some((candidate) => candidate.dispatches.some((d) => d.agentId === event.agentId))) return rejected(state, "duplicate_agent");
+    const itemIndex = state.work.findIndex((candidate) => candidate.id === event.workId);
+    const currentItem = itemIndex === -1 ? undefined : state.work[itemIndex];
+    const dispatchIndex = currentItem?.dispatches.findIndex((candidate) => candidate.dispatchId === event.dispatchId && candidate.attempt === event.attempt) ?? -1;
+    const currentDispatch = dispatchIndex === -1 ? undefined : currentItem?.dispatches[dispatchIndex];
+    if (currentDispatch?.status !== "uncertain" || currentDispatch.agentId
+      || currentDispatch.ownerRuntimeId !== event.expected.ownerRuntimeId || currentDispatch.ownerGeneration !== event.expected.generation) return rejected(state, "stale_cleanup");
+    if (!event.agentId || state.work.some((candidate) => candidate.dispatches.some((d) => d.agentId === event.agentId))) return rejected(state, "duplicate_agent");
+    const { next, item } = cloneStateWithItem(state, itemIndex, event.at);
+    const dispatch = item.dispatches[dispatchIndex]!;
     dispatch.agentId = event.agentId;
     dispatch.boundAt = event.at;
     return applied(next, event.at);
   }
 
   if (event.type === "dispatch_started") {
-    const found = findByAgent(next, event.agentId);
-    if (!found) return rejected(state, "agent_not_active");
-    if (found.dispatch.status === "running") return rejected(state, "duplicate_event");
-    found.dispatch.status = "running";
-    found.dispatch.startedAt = event.at;
+    const itemIndex = findByAgentIndex(state, event.agentId);
+    if (itemIndex === -1) return rejected(state, "agent_not_active");
+    if (activeDispatch(state.work[itemIndex]!)!.status === "running") return rejected(state, "duplicate_event");
+    const { next, item } = cloneStateWithItem(state, itemIndex, event.at);
+    const dispatch = activeDispatch(item)!;
+    dispatch.status = "running";
+    dispatch.startedAt = event.at;
     return applied(next, event.at);
   }
 
   if (event.type === "dispatch_settled") {
-    const found = findByAgent(next, event.agentId);
-    if (!found) return rejected(state, "agent_not_active");
-    settleDispatch(next, found, event, event.at);
+    const itemIndex = findByAgentIndex(state, event.agentId);
+    if (itemIndex === -1) return rejected(state, "agent_not_active");
+    const { next, item } = cloneStateWithItem(state, itemIndex, event.at);
+    settleDispatch(next, { item, dispatch: activeDispatch(item)! }, event, event.at);
     return applied(next, event.at);
   }
 
   if (event.type === "dispatch_awaiting_verify") {
-    const found = findByAgent(next, event.agentId);
-    if (!found) return rejected(state, "agent_not_active");
-    if (found.item.verify === undefined) return rejected(state, "verify_not_declared");
+    const itemIndex = findByAgentIndex(state, event.agentId);
+    if (itemIndex === -1) return rejected(state, "agent_not_active");
+    if (state.work[itemIndex]!.verify === undefined) return rejected(state, "verify_not_declared");
+    const { next, item } = cloneStateWithItem(state, itemIndex, event.at);
+    const dispatch = activeDispatch(item)!;
     // The worker has finished; persist its evidence so a restart re-verifies instead of discarding it.
-    found.dispatch.status = "verifying";
-    found.dispatch.result = truncate(event.result, MAX_ORCHESTRATION_RESULT_CHARS);
-    found.dispatch.usage = event.usage;
-    found.dispatch.settledAt = event.at;
-    found.dispatch.consumeStatus = "provider_owned";
+    dispatch.status = "verifying";
+    dispatch.result = truncate(event.result, MAX_ORCHESTRATION_RESULT_CHARS);
+    dispatch.usage = event.usage;
+    dispatch.settledAt = event.at;
+    dispatch.consumeStatus = "provider_owned";
     return applied(next, event.at);
   }
 
   if (event.type === "dispatch_verified") {
-    const found = findVerifying(next, event.agentId);
-    if (!found) return rejected(state, "dispatch_not_verifying");
-    settleDispatch(next, found, { outcome: "completed", result: found.dispatch.result, usage: found.dispatch.usage, verify: event.verify }, event.at);
+    const itemIndex = findVerifyingIndex(state, event.agentId);
+    if (itemIndex === -1) return rejected(state, "dispatch_not_verifying");
+    const { next, item } = cloneStateWithItem(state, itemIndex, event.at);
+    const dispatch = item.dispatches.at(-1)!;
+    settleDispatch(next, { item, dispatch }, { outcome: "completed", result: dispatch.result, usage: dispatch.usage, verify: event.verify }, event.at);
     return applied(next, event.at);
   }
 
   if (event.type === "dispatch_spawn_failed" || event.type === "dispatch_interrupted" || event.type === "dispatch_uncertain") {
-    const item = next.work.find((candidate) => candidate.id === event.workId);
-    const dispatch = item && activeDispatch(item);
-    if (!item || !dispatch || dispatch.dispatchId !== event.dispatchId) return rejected(state, "stale_dispatch");
+    const itemIndex = state.work.findIndex((candidate) => candidate.id === event.workId);
+    const currentItem = itemIndex === -1 ? undefined : state.work[itemIndex];
+    const currentDispatch = currentItem && activeDispatch(currentItem);
+    if (!currentItem || !currentDispatch || currentDispatch.dispatchId !== event.dispatchId) return rejected(state, "stale_dispatch");
+    const { next, item } = cloneStateWithItem(state, itemIndex, event.at);
+    const dispatch = activeDispatch(item)!;
     const uncertain = event.type !== "dispatch_spawn_failed";
     dispatch.status = uncertain ? "uncertain" : "failed";
     dispatch.error = truncate(event.error, MAX_ORCHESTRATION_ERROR_CHARS);
@@ -635,8 +688,19 @@ export function applyOrchestrationEvent(
   }
 
   if (event.type === "consume_recorded") {
-    const dispatch = next.work.flatMap((item) => item.dispatches).find((candidate) => candidate.agentId === event.agentId);
-    if (dispatch?.consumeStatus !== "pending" || isUnconfirmedDispatch(dispatch)) return rejected(state, "consume_not_pending");
+    let itemIndex = -1;
+    let dispatchIndex = -1;
+    for (let i = 0; i < state.work.length && itemIndex === -1; i++) {
+      const idx = state.work[i]!.dispatches.findIndex((candidate) => candidate.agentId === event.agentId);
+      if (idx !== -1) {
+        itemIndex = i;
+        dispatchIndex = idx;
+      }
+    }
+    const currentDispatch = itemIndex === -1 ? undefined : state.work[itemIndex]!.dispatches[dispatchIndex];
+    if (currentDispatch?.consumeStatus !== "pending" || isUnconfirmedDispatch(currentDispatch)) return rejected(state, "consume_not_pending");
+    const { next, item } = cloneStateWithItem(state, itemIndex, event.at);
+    const dispatch = item.dispatches[dispatchIndex]!;
     dispatch.consumeAttempts += 1;
     if (event.consumed) dispatch.consumeStatus = "consumed";
     else if (dispatch.consumeAttempts >= 3) dispatch.consumeStatus = "unavailable";
@@ -645,12 +709,15 @@ export function applyOrchestrationEvent(
   }
 
   if (event.type === "wake_acknowledged") {
-    if (!next.pendingWake || next.pendingWake.sequence !== event.sequence) return rejected(state, "stale_wake");
+    if (!state.pendingWake || state.pendingWake.sequence !== event.sequence) return rejected(state, "stale_wake");
+    const next = cloneShell(state, event.at);
     next.pendingWake = undefined;
     return applied(next, event.at);
   }
 
   if (event.type === "cancelled") {
+    const next = cloneState(state);
+    next.owner.leaseExpiresAt = event.at + ORCHESTRATION_OWNER_LEASE_MS;
     next.status = "cancelled";
     next.pendingWake = undefined;
     for (const item of next.work) {

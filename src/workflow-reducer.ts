@@ -167,7 +167,7 @@ function validateExecutionOwnership(
 function resolveTarget(
   run: WorkflowRunState,
   outcome: string,
-): { target?: string; terminal?: WorkflowTerminalStatus; error?: string; failure?: WorkflowTransitionFailure } {
+): { target?: string; targetState?: WorkflowDefinition["states"][string]; terminal?: WorkflowTerminalStatus; error?: string; failure?: WorkflowTransitionFailure } {
   const current = run.definition.states[run.currentState];
   if (!current) return { error: `Current state "${run.currentState}" is not defined` };
   if (current.terminal) return { error: `Workflow is already ${current.terminal}` };
@@ -197,7 +197,7 @@ function resolveTarget(
       },
     };
   }
-  return { target, terminal: targetState.terminal };
+  return { target, targetState, terminal: targetState.terminal };
 }
 
 function settleExecution(
@@ -224,11 +224,12 @@ export function transitionWorkflowRun(
   const ownershipError = validateExecutionOwnership(run, input.actor, at);
   if (ownershipError) return { applied: false, error: ownershipError };
   const resolved = resolveTarget(run, input.outcome);
-  if (!resolved.target) return { applied: false, error: resolved.error ?? "Unknown workflow transition error", failure: resolved.failure };
+  if (!resolved.target || !resolved.targetState) {
+    return { applied: false, error: resolved.error ?? "Unknown workflow transition error", failure: resolved.failure };
+  }
 
   const target = resolved.target;
-  const targetState = run.definition.states[target];
-  if (!targetState) return { applied: false, error: `Transition target "${target}" is not defined` };
+  const targetState = resolved.targetState;
   if (targetState.terminal === "paused" || input.admission) {
     const admissionError = validateWorkflowAdmissionRecord(input.admission);
     if (admissionError) return { applied: false, error: admissionError };

@@ -489,7 +489,11 @@ export function reviseWorkflowRun(
   const graphError = validateGraph(run, definition, summary);
   if (graphError) return graphError;
   const reissued = summary.reissuedStates.length > 0;
-  if (!reissued && JSON.stringify(definition) === JSON.stringify(run.definition)) {
+  const structurallyChanged = reissued
+    || summary.addedStates.length > 0
+    || summary.addedTransitions.length > 0
+    || summary.redirectedTransitions.length > 0;
+  if (!structurallyChanged && JSON.stringify(definition) === JSON.stringify(run.definition)) {
     return rejected("invalid_patch", "Workflow revision is a no-op.");
   }
 
@@ -511,7 +515,7 @@ export function reviseWorkflowRun(
           definition: structuredClone(run.definition),
           reason,
           supersededAt: at,
-          supersededBy: structuredClone(actor),
+          supersededBy: { sessionId: actor.sessionId, runtimeId: actor.runtimeId },
           changes,
         },
       ],
