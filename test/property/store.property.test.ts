@@ -162,4 +162,143 @@ describe("task store properties", () => {
       propertyOptions(25, 250),
     );
   }, 60_000);
+
+  it("enforces claim ownership, bearer IDs, lease expiry, and reopen persistence", () => {
+    type ClaimOp =
+      | { kind: "claim"; actor: "a" | "b"; leaseMs: number }
+      | { kind: "heartbeat"; validBearer: boolean; leaseMs: number }
+      | { kind: "advance"; deltaMs: number }
+      | { kind: "releaseExpired"; toPending: boolean }
+      | { kind: "complete"; bearer: "valid" | "wrong" | "none" }
+      | { kind: "reopen" };
+
+    const claimOp: fc.Arbitrary<ClaimOp> = fc.oneof(
+      fc.record({ kind: fc.constant<"claim">("claim"), actor: fc.constantFrom<"a" | "b">("a", "b"), leaseMs: fc.integer({ min: 1_000, max: 60_000 }) }),
+      fc.record({ kind: fc.constant<"heartbeat">("heartbeat"), validBearer: fc.boolean(), leaseMs: fc.integer({ min: 1_000, max: 60_000 }) }),
+      fc.record({ kind: fc.constant<"advance">("advance"), deltaMs: fc.integer({ min: 1, max: 70_000 }) }),
+      fc.record({ kind: fc.constant<"releaseExpired">("releaseExpired"), toPending: fc.boolean() }),
+      fc.record({ kind: fc.constant<"complete">("complete"), bearer: fc.constantFrom<"valid" | "wrong" | "none">("valid", "wrong", "none") }),
+      fc.record({ kind: fc.constant<"reopen">("reopen") }),
+    );
+
+    const actors = {
+      a: { ownerSessionId: "session-a", ownerRuntimeId: "runtime-a" },
+      b: { ownerSessionId: "session-b", ownerRuntimeId: "runtime-b" },
+    } as const;
+
+    fc.assert(
+      fc.property(fc.array(claimOp, { minLength: 1, maxLength: 30 }), (ops) => {
+        const directory = mkdtempSync(join(tmpdir(), "pi-loop-task-claim-property-"));
+        const path = join(directory, "tasks.json");
+        let store = new TaskStore(path);
+        let now = 1_000_000;
+        let status: TaskStatus = "pending";
+        let claim: {
+          claimId: string;
+          ownerSessionId: string;
+          ownerRuntimeId: string;
+          leaseExpiresAt: number;
+          attempt: number;
+        } | undefined;
+
+        try {
+          const created = store.create("Claimable task", "verify lease invariants");
+          const taskId = created.id;
+
+          for (const op of ops) {
+            switch (op.kind) {
+              case "advance":
+                now += op.deltaMs;
+                break;
+              case "claim": {
+                const actor = actors[op.actor];
+                const existingIsLive = claim !== undefined && claim.leaseExpiresAt > now;
+                const sameLiveOwner = existingIsLive
+                  && claim!.ownerSessionId === actor.ownerSessionId
+                  && claim!.ownerRuntimeId === actor.ownerRuntimeId;
+                const allowed = status !== "completed" && (!existingIsLive || sameLiveOwner);
+                const result = store.claim(taskId, { ...actor, leaseMs: op.leaseMs, now });
+                expect(result !== undefined).toBe(allowed);
+                if (allowed && result) {
+                  expect(result.renewed).toBe(sameLiveOwner);
+                  claim = sameLiveOwner && claim
+                    ? { ...claim, leaseExpiresAt: now + op.leaseMs }
+                    : {
+                        claimId: result.claim.claimId,
+                        ownerSessionId: actor.ownerSessionId,
+                        ownerRuntimeId: actor.ownerRuntimeId,
+                        leaseExpiresAt: now + op.leaseMs,
+                        attempt: (claim?.attempt ?? 0) + 1,
+                      };
+                  status = "in_progress";
+                }
+                break;
+              }
+              case "heartbeat": {
+                const bearer = op.validBearer ? (claim?.claimId ?? "missing") : "wrong-claim-id";
+                const allowed = status === "in_progress"
+                  && claim !== undefined
+                  && claim.claimId === bearer
+                  && claim.leaseExpiresAt > now;
+                const result = store.heartbeat(taskId, bearer, now, op.leaseMs);
+                expect(result !== undefined).toBe(allowed);
+                if (allowed && claim) {
+                  claim = { ...claim, leaseExpiresAt: now + op.leaseMs };
+                }
+                break;
+              }
+              case "releaseExpired": {
+                const allowed = claim !== undefined && claim.leaseExpiresAt <= now;
+                const result = store.releaseExpiredClaim(taskId, { toPending: op.toPending, now });
+                expect(result !== undefined).toBe(allowed);
+                if (allowed) {
+                  if (op.toPending && status === "in_progress") status = "pending";
+                  claim = undefined;
+                }
+                break;
+              }
+              case "complete": {
+                const bearer = op.bearer === "valid"
+                  ? claim?.claimId
+                  : op.bearer === "wrong"
+                    ? "wrong-claim-id"
+                    : undefined;
+                const allowed = status !== "completed"
+                  && (!claim || (claim.claimId === bearer && claim.leaseExpiresAt > now));
+                const result = store.complete(taskId, bearer, now);
+                expect(result !== undefined).toBe(allowed);
+                if (allowed) {
+                  status = "completed";
+                  claim = undefined;
+                }
+                break;
+              }
+              case "reopen": {
+                const allowed = status === "completed";
+                const result = store.reopen(taskId);
+                expect(result !== undefined).toBe(allowed);
+                if (allowed) {
+                  status = "pending";
+                  claim = undefined;
+                }
+                break;
+              }
+            }
+
+            store = new TaskStore(path);
+            const persisted = store.get(taskId)!;
+            expect(persisted.status).toBe(status);
+            if (claim) {
+              expect(persisted.claim).toMatchObject(claim);
+            } else {
+              expect(persisted.claim).toBeUndefined();
+            }
+          }
+        } finally {
+          rmSync(directory, { recursive: true, force: true });
+        }
+      }),
+      propertyOptions(25, 100),
+    );
+  }, 60_000);
 });
