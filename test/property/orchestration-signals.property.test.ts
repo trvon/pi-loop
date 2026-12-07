@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { type AckSignal, applyAckSignal, classifySettlement, createAckWindow, type DelayClass, delayClass, observeDelay, validateAckWindow } from "../../src/ack-window.js";
+import { type AckSignal, ADMISSION_BACKOFF, applyAckSignal, CONGESTION_BACKOFF, classifySettlement, createAckWindow, type DelayClass, delayClass, observeDelay, type SettlementEvidence, validateAckWindow } from "../../src/ack-window.js";
 import type { RpcEventBus } from "../../src/rpc/cross-extension-rpc.js";
 import { createSubagentProviderSelector, createSubagentsV1Provider, type SubagentLifecycleEvent, type SubagentProvider } from "../../src/runtime/subagent-provider.js";
 import { propertyOptions } from "./config.js";
@@ -74,6 +74,69 @@ describe("delay signal properties", () => {
       const { window, signals } = run(32, samples);
       expect(signals).not.toContain("congestion");
       expect(window.losses).toBe(0);
+    }), propertyOptions());
+  });
+
+  it("classifies non-success and rejected samples and enforces task-loss, timeout, and admission-backoff invariants", () => {
+    type OutcomeKind = "ok" | "empty" | "verify_failed" | "task_error" | "congestion_error" | "timeout_error";
+    const mixedSample = fc.record({
+      kind: fc.constantFrom<OutcomeKind>("ok", "empty", "verify_failed", "task_error", "congestion_error", "timeout_error"),
+      attempt: fc.constantFrom(1, 2),
+      rejected: fc.boolean(),
+      sameWindow: fc.boolean(),
+    });
+    fc.assert(fc.property(fc.integer({ min: 1, max: 32 }), fc.array(mixedSample, { minLength: 1, maxLength: 60 }), (ceiling, items) => {
+      let window = createAckWindow(ceiling);
+      let at = 0;
+      for (const item of items) {
+        at += 10;
+        const evidence: SettlementEvidence = item.kind === "ok"
+          ? { outcome: "completed", result: "done", attempt: item.attempt, verifyPassed: true }
+          : item.kind === "empty"
+            ? { outcome: "completed", result: "   ", attempt: item.attempt }
+            : item.kind === "verify_failed"
+              ? { outcome: "completed", result: "done", attempt: item.attempt, verifyPassed: false }
+              : item.kind === "task_error"
+                ? { outcome: "failed", error: "AssertionError: expected 1 to be 2", attempt: item.attempt }
+                : item.kind === "congestion_error"
+                  ? { outcome: "failed", error: "HTTP 503 overloaded", attempt: item.attempt }
+                  : { outcome: "failed", error: "request timed out", attempt: item.attempt };
+
+        const before = window;
+        const signal = classifySettlement(evidence, before);
+        const requestedAt = item.sameWindow && before.recoverAt !== undefined ? before.recoverAt : at - 1;
+        const inSameWindow = before.recoverAt !== undefined && requestedAt <= before.recoverAt;
+        window = observeDelay(applyAckSignal(before, signal, ceiling, { at, requestedAt, rejected: item.rejected }), evidence);
+
+        expect(validateAckWindow(structuredClone(window), ceiling)).toBe(true);
+        expect(window.cwnd).toBeGreaterThanOrEqual(1);
+        expect(window.cwnd).toBeLessThanOrEqual(ceiling);
+
+        if (item.kind === "empty" || item.kind === "verify_failed" || item.kind === "task_error") {
+          expect(signal).toBe("task_loss");
+          expect(window.cwnd).toBe(before.cwnd);
+          expect(window.ssthresh).toBe(before.ssthresh);
+          expect(window.taskLosses).toBe(before.taskLosses + 1);
+        } else if (item.kind === "timeout_error") {
+          expect(signal).toBe("timeout");
+          expect(window.cwnd).toBe(1);
+          expect(window.losses).toBe(before.losses + 1);
+          if (inSameWindow) expect(window.ssthresh).toBe(before.ssthresh);
+          else expect(window.ssthresh).toBe(Math.max(1, Math.floor(before.cwnd * CONGESTION_BACKOFF)));
+        } else if (item.kind === "congestion_error") {
+          expect(signal).toBe("congestion");
+          expect(window.losses).toBe(before.losses + 1);
+          if (inSameWindow) {
+            expect(window.cwnd).toBe(before.cwnd);
+            expect(window.ssthresh).toBe(before.ssthresh);
+          } else {
+            const expectedCut = Math.max(1, Math.floor(before.cwnd * (item.rejected ? ADMISSION_BACKOFF : CONGESTION_BACKOFF)));
+            expect(window.cwnd).toBe(expectedCut);
+            expect(window.ssthresh).toBe(expectedCut);
+          }
+        }
+      }
+      expect(window.acks + window.losses + window.taskLosses).toBe(items.length);
     }), propertyOptions());
   });
 });
