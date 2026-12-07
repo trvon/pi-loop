@@ -2533,12 +2533,14 @@ describe("dynamic loop pump", () => {
     expect(sentCustomMessages).toHaveLength(1);
 
     const loopUpdate = toolMap.get("LoopUpdate");
+    const beforeContinue = Date.now();
     await loopUpdate!.execute?.("2", { id: "1", status: "continue", state: "one slice done" });
 
     data = readJsonFile(storePath);
     expect(data.loops[0].dynamic.awaitingUpdate).toBe(false);
-    expect(data.loops[0].dynamic.nextWakeAt).toBeUndefined();
+    expect(data.loops[0].dynamic.nextWakeAt).toBeGreaterThanOrEqual(beforeContinue + 30_000);
 
+    await vi.advanceTimersByTimeAsync(30_000);
     for (const handler of extensionHandlers.get("agent_end") ?? []) {
       await handler(null, ctx);
     }
@@ -2568,6 +2570,7 @@ describe("dynamic loop pump", () => {
         state: `iteration ${iteration}`,
       });
       expect(updated?.content[0]?.text).not.toContain("not found");
+      await vi.advanceTimersByTimeAsync(30_000);
       for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
       await Promise.resolve();
     }
@@ -2586,6 +2589,160 @@ describe("dynamic loop pump", () => {
       nextId: 2,
       loops: [{ id: "1", fireCount: 20 }],
     });
+  });
+
+  it("enforces default 30s minimum idle cooldown and exponential backoff on no-op wakes", async () => {
+    const { pi, commandMap, toolMap, extensionHandlers, sentMessages: sentCustomMessages } = createMockPi();
+
+    extension(pi as any);
+    await vi.advanceTimersByTimeAsync(6100);
+    await Promise.resolve();
+
+    const ctx = makeCtx();
+    for (const handler of extensionHandlers.get("turn_start") ?? []) await handler(null, ctx);
+    await commandMap.get("loop")!.handler?.("idle cooldown regression", ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(1);
+
+    const loopUpdate = toolMap.get("LoopUpdate")!;
+    // Progress update (state changed) -> 30s cooldown, not 0ms immediate refire
+    await loopUpdate.execute?.("u1", { id: "1", status: "continue", state: "progress 1" });
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(29_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(2);
+
+    // No-op update (same state, no tool calls) -> exponential backoff (60s)
+    await loopUpdate.execute?.("u2", { id: "1", status: "continue", state: "progress 1" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(3);
+
+    // Substantive tool execution resets backoff streak back to 30s
+    for (const handler of extensionHandlers.get("tool_execution_end") ?? []) {
+      await handler({ toolName: "bash", isError: false, args: { command: "echo ok" } }, ctx);
+    }
+    await loopUpdate.execute?.("u3", { id: "1", status: "continue", state: "progress 1" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(4);
+  });
+
+  it("allows disabling idle cooldown via PI_LOOP_MIN_IDLE_COOLDOWN=0 and rejects invalid values", async () => {
+    const prev = process.env.PI_LOOP_MIN_IDLE_COOLDOWN;
+    try {
+      process.env.PI_LOOP_MIN_IDLE_COOLDOWN = "bogus";
+      const bad = createMockPi();
+      expect(() => extension(bad.pi as any)).toThrow(/Invalid PI_LOOP_MIN_IDLE_COOLDOWN/);
+
+      process.env.PI_LOOP_MIN_IDLE_COOLDOWN = "0";
+      const { pi, commandMap, toolMap, extensionHandlers, sentMessages: sentCustomMessages } = createMockPi();
+      extension(pi as any);
+      await vi.advanceTimersByTimeAsync(6100);
+      await Promise.resolve();
+
+      const ctx = makeCtx();
+      for (const handler of extensionHandlers.get("turn_start") ?? []) await handler(null, ctx);
+      await commandMap.get("loop")!.handler?.("immediate idle control", ctx);
+      await Promise.resolve();
+      expect(sentCustomMessages).toHaveLength(1);
+
+      await toolMap.get("LoopUpdate")!.execute?.("u1", { id: "1", status: "continue" });
+      for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+      await Promise.resolve();
+      expect(sentCustomMessages).toHaveLength(2);
+    } finally {
+      if (prev === undefined) delete process.env.PI_LOOP_MIN_IDLE_COOLDOWN;
+      else process.env.PI_LOOP_MIN_IDLE_COOLDOWN = prev;
+    }
+  });
+
+  it("trips session circuit breaker on PI_LOOP_MAX_TURNS and PI_LOOP_MAX_CACHE_TOKENS", async () => {
+    const prevTurns = process.env.PI_LOOP_MAX_TURNS;
+    const prevCache = process.env.PI_LOOP_MAX_CACHE_TOKENS;
+    const prevCooldown = process.env.PI_LOOP_MIN_IDLE_COOLDOWN;
+    try {
+      process.env.PI_LOOP_MAX_TURNS = "0";
+      expect(() => extension(createMockPi().pi as any)).toThrow(/Invalid PI_LOOP_MAX_TURNS/);
+      delete process.env.PI_LOOP_MAX_TURNS;
+
+      process.env.PI_LOOP_MAX_CACHE_TOKENS = "not-a-number";
+      expect(() => extension(createMockPi().pi as any)).toThrow(/Invalid PI_LOOP_MAX_CACHE_TOKENS/);
+
+      // Turn limit trips after 2 turns and pauses active loops without firing again
+      process.env.PI_LOOP_MAX_TURNS = "2";
+      delete process.env.PI_LOOP_MAX_CACHE_TOKENS;
+      process.env.PI_LOOP_MIN_IDLE_COOLDOWN = "0";
+      const trippedEvents: unknown[] = [];
+      const h1 = createMockPi();
+      h1.pi.events.on("loops:circuit_breaker", (payload) => trippedEvents.push(payload));
+      extension(h1.pi as any);
+      await vi.advanceTimersByTimeAsync(6100);
+      await Promise.resolve();
+
+      const ctx = makeCtx();
+      for (const handler of h1.extensionHandlers.get("turn_start") ?? []) await handler(null, ctx);
+      await h1.commandMap.get("loop")!.handler?.("bounded turn loop", ctx);
+      await Promise.resolve();
+      expect(h1.sentMessages).toHaveLength(1);
+
+      for (const handler of h1.extensionHandlers.get("turn_end") ?? []) await handler({ message: {} }, ctx);
+      expect(trippedEvents).toHaveLength(0);
+      for (const handler of h1.extensionHandlers.get("turn_end") ?? []) await handler({ message: {} }, ctx);
+      expect(trippedEvents).toHaveLength(1);
+      expect(trippedEvents[0]).toMatchObject({ kind: "turns", observed: 2, limit: 2 });
+
+      // Loop was paused by controller_limit and no further wake is sent
+      const listed = await h1.toolMap.get("LoopList")!.execute?.("list", {});
+      expect(listed?.content[0]?.text).toContain("[paused]");
+      expect(listed?.content[0]?.text).toContain("[pause:controller_limit]");
+      expect(h1.sentMessages).toHaveLength(1);
+
+      // Cache token limit trips when cumulative cacheRead + cacheWrite reaches cap
+      delete process.env.PI_LOOP_MAX_TURNS;
+      process.env.PI_LOOP_MAX_CACHE_TOKENS = "1000";
+      const cacheTrips: unknown[] = [];
+      const h2 = createMockPi();
+      h2.pi.events.on("loops:circuit_breaker", (payload) => cacheTrips.push(payload));
+      extension(h2.pi as any);
+      await vi.advanceTimersByTimeAsync(6100);
+      await Promise.resolve();
+
+      for (const handler of h2.extensionHandlers.get("turn_start") ?? []) await handler(null, ctx);
+      await h2.toolMap.get("LoopCreate")!.execute?.("c1", { trigger: "5m", prompt: "poll", triggerType: "cron" });
+      for (const handler of h2.extensionHandlers.get("turn_end") ?? []) {
+        await handler({ message: { usage: { cacheRead: 600, cacheWrite: 200 } } }, ctx);
+      }
+      expect(cacheTrips).toHaveLength(0);
+      for (const handler of h2.extensionHandlers.get("turn_end") ?? []) {
+        await handler({ message: { usage: { cacheRead: 250, cacheWrite: 0 } } }, ctx);
+      }
+      expect(cacheTrips).toHaveLength(1);
+      expect(cacheTrips[0]).toMatchObject({ kind: "cache_tokens", observed: 1050, limit: 1000 });
+    } finally {
+      if (prevTurns === undefined) delete process.env.PI_LOOP_MAX_TURNS;
+      else process.env.PI_LOOP_MAX_TURNS = prevTurns;
+      if (prevCache === undefined) delete process.env.PI_LOOP_MAX_CACHE_TOKENS;
+      else process.env.PI_LOOP_MAX_CACHE_TOKENS = prevCache;
+      if (prevCooldown === undefined) delete process.env.PI_LOOP_MIN_IDLE_COOLDOWN;
+      else process.env.PI_LOOP_MIN_IDLE_COOLDOWN = prevCooldown;
+    }
   });
 
   it("recovers a queued dynamic wake after a session switch clears in-memory notifications", async () => {

@@ -87,6 +87,18 @@ export type LoopReducerEvent =
     };
   }
   | {
+    type: "LOOP_JOURNAL_UPDATED";
+    at: number;
+    source: ReducerSource;
+    entityType?: "loop";
+    entityId?: string;
+    payload: {
+      id: string;
+      state?: string;
+      metrics?: string;
+    };
+  }
+  | {
     type: "LOOP_ORCHESTRATION_MUTATED";
     at: number;
     source: ReducerSource;
@@ -229,6 +241,9 @@ export function reduceLoopState(state: LoopReducerState, event: LoopReducerEvent
             nextWakeAt: event.payload.dynamic?.nextWakeAt,
             awaitingUpdate: event.payload.dynamic?.awaitingUpdate ?? false,
             lastUpdatedAt: event.payload.dynamic?.lastUpdatedAt ?? event.at,
+            ...(event.payload.dynamic?.idleNoProgressStreak !== undefined
+              ? { idleNoProgressStreak: event.payload.dynamic.idleNoProgressStreak }
+              : {}),
           }
         : undefined,
       workflow: event.payload.workflow ? createWorkflowRun(event.payload.workflow, event.at, event.payload.actor) : undefined,
@@ -302,6 +317,18 @@ export function reduceLoopState(state: LoopReducerState, event: LoopReducerEvent
       nextWakeAt: "nextWakeAt" in event.payload.dynamic ? event.payload.dynamic.nextWakeAt : loop.dynamic?.nextWakeAt,
       awaitingUpdate: event.payload.dynamic.awaitingUpdate ?? loop.dynamic?.awaitingUpdate ?? false,
       lastUpdatedAt: event.payload.dynamic.lastUpdatedAt ?? event.at,
+      ...(event.payload.dynamic.idleNoProgressStreak !== undefined || loop.dynamic?.idleNoProgressStreak !== undefined
+        ? { idleNoProgressStreak: event.payload.dynamic.idleNoProgressStreak ?? loop.dynamic?.idleNoProgressStreak }
+        : {}),
+    };
+    loop.updatedAt = event.at;
+  }
+
+  if (event.type === "LOOP_JOURNAL_UPDATED") {
+    loop.journal = {
+      state: event.payload.state ?? loop.journal?.state,
+      metrics: event.payload.metrics ?? loop.journal?.metrics,
+      updatedAt: event.at,
     };
     loop.updatedAt = event.at;
   }

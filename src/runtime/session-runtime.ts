@@ -12,6 +12,14 @@ export interface SessionSwitchEvent {
 // minute-granular, so 30s gives sub-minute wake latency while idle.
 const HEARTBEAT_MS = 30_000;
 
+const LOOP_BOOKKEEPING_TOOLS = new Set([
+  "LoopCreate",
+  "LoopList",
+  "LoopUpdate",
+  "LoopDelete",
+  "LoopHelp",
+]);
+
 export interface SessionRuntimeOptions {
   pi: ExtensionAPI;
   getLoopScope: () => LoopScope;
@@ -46,6 +54,9 @@ export interface SessionRuntimeOptions {
     reason: LoopExpiryReason,
     generation: number,
   ) => void;
+  onSubstantiveToolExecution?: () => void;
+  onTurnEnd?: (usage?: { cacheRead?: number; cacheWrite?: number }) => void;
+  onSessionReset?: () => void;
 }
 
 export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): void {
@@ -78,6 +89,9 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     cleanDoneTasks,
     isContextCurrent,
     emitLoopExpired,
+    onSubstantiveToolExecution,
+    onTurnEnd,
+    onSessionReset,
   } = options;
 
   let storeUpgraded = false;
@@ -242,6 +256,7 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     getTriggerSystem().stop();
     stopHeartbeat();
     releaseTaskBacklogWakes();
+    onSessionReset?.();
     notificationRuntime.clear("session_shutdown");
     await Promise.all([shutdownMonitors(), shutdownOrchestrations()]);
     setSessionId(undefined);
@@ -257,6 +272,7 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     stopHeartbeat();
     notificationRuntime.clear("session_switch");
     releaseTaskBacklogWakes();
+    onSessionReset?.();
     await Promise.all([shutdownMonitors(), shutdownOrchestrations()]);
     setSessionId(undefined);
     storeUpgraded = false;
@@ -284,6 +300,10 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
       input?: { command?: string };
     };
 
+    if (typed.toolName && !LOOP_BOOKKEEPING_TOOLS.has(typed.toolName)) {
+      onSubstantiveToolExecution?.();
+    }
+
     if (typed.toolName !== "bash" || typed.isError) return;
 
     const command = typed.args?.command ?? typed.input?.command;
@@ -291,5 +311,10 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     if (!/^\s*git\s+commit\b/i.test(command)) return;
 
     await cleanDoneTasks();
+  });
+
+  pi.on("turn_end", (event: unknown) => {
+    const typed = event as { message?: { usage?: { cacheRead?: number; cacheWrite?: number } } } | undefined;
+    onTurnEnd?.(typed?.message?.usage);
   });
 }

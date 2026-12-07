@@ -212,6 +212,39 @@ describe("LoopCreate", () => {
     expect(h.store.get("1")?.trigger).toEqual({ type: "event", source: "tool_execution_start" });
   });
 
+  it("normalizes interval/every prefixed durations into cron triggers", async () => {
+    for (const trigger of ["interval 4m", "interval: 4m", "every 5m", "every: 1h"]) {
+      const local = setup();
+      const result = await local.result("LoopCreate", { trigger, prompt: "poll" });
+      expect(result.details).toMatchObject({ tone: "success" });
+      expect(local.store.get("1")?.trigger.type).toBe("cron");
+    }
+  });
+
+  it("rejects unknown implicit event strings unless triggerType event is explicit", async () => {
+    const rejected = await h.result("LoopCreate", { trigger: "interval soon", prompt: "poll" });
+    expect(rejected.details).toMatchObject({ tone: "error", summary: "Loop was not created" });
+    expect(rejected.content[0].text).toContain('triggerType: "event"');
+    expect(h.store.list()).toHaveLength(0);
+    expect(h.triggerSystem.add).not.toHaveBeenCalled();
+
+    const rejectedEventPrefix = await h.result("LoopCreate", { trigger: "event: custom-signal", prompt: "react" });
+    expect(rejectedEventPrefix.details).toMatchObject({ tone: "error", summary: "Loop was not created" });
+    expect(h.store.list()).toHaveLength(0);
+
+    // Explicit triggerType: "event" still permits custom event sources (control)
+    const explicit = await h.result("LoopCreate", { trigger: "custom:signal", triggerType: "event", prompt: "react" });
+    expect(explicit.details).toMatchObject({ tone: "success" });
+    expect(h.store.get("1")?.trigger).toEqual({ type: "event", source: "custom:signal" });
+  });
+
+  it("returns a structured error when explicit cron trigger cannot be parsed", async () => {
+    const result = await h.result("LoopCreate", { trigger: "interval soon", triggerType: "cron", prompt: "poll" });
+    expect(result.details).toMatchObject({ tone: "error", summary: "Loop was not created" });
+    expect(result.content[0].text).toContain("Cannot parse interval");
+    expect(h.store.list()).toHaveLength(0);
+  });
+
   it("persists readOnly and maxFires flags", async () => {
     await h.text("LoopCreate", { trigger: "5m", prompt: "poll", triggerType: "cron", readOnly: true, maxFires: 20 });
     const entry = h.store.get("1");
@@ -477,8 +510,43 @@ describe("LoopUpdate", () => {
     expect(h.triggerSystem.remove).toHaveBeenCalledWith("1");
   });
 
-  it("rejects non-dynamic loops", async () => {
+  it("journals state and metrics on scheduled cron/hybrid loops without disarming triggers", async () => {
     h.store.create({ type: "cron", schedule: "*/5 * * * *" }, "fixed", { recurring: true });
+    h.triggerSystem.add.mockClear();
+    h.triggerSystem.remove.mockClear();
+
+    const ok = await h.result("LoopUpdate", {
+      id: "2",
+      status: "continue",
+      state: "checked build",
+      metrics: "0 failures",
+    });
+    expect(ok.details).toMatchObject({ tone: "success" });
+    expect(ok.content[0].text).toContain("Scheduled loop #2 journal updated");
+    expect(h.store.get("2")?.journal).toMatchObject({
+      state: "checked build",
+      metrics: "0 failures",
+    });
+    expect(h.triggerSystem.add).not.toHaveBeenCalled();
+    expect(h.triggerSystem.remove).not.toHaveBeenCalled();
+
+    const rejected = await h.result("LoopUpdate", {
+      id: "2",
+      status: "continue",
+      state: "changed",
+      nextInterval: "10m",
+    });
+    expect(rejected.details).toMatchObject({ tone: "error", code: "unsupported_for_scheduled_loop" });
+    expect(rejected.content[0].text).toContain("unsupported_for_scheduled_loop");
+    expect(h.store.get("2")?.journal?.state).toBe("checked build");
+
+    const paused = await h.result("LoopUpdate", { id: "2", status: "paused" });
+    expect(paused.details).toMatchObject({ tone: "error", code: "unsupported_for_scheduled_loop" });
+    expect(h.store.get("2")?.status).toBe("active");
+  });
+
+  it("rejects event-only non-dynamic loops", async () => {
+    h.store.create({ type: "event", source: "tasks:created" }, "evt", { recurring: true });
 
     expect(await h.text("LoopUpdate", { id: "2", status: "continue" })).toBe("Loop #2 is not a dynamic loop");
   });

@@ -525,6 +525,30 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
     });
   }
 
+  updateJournal(
+    id: string,
+    fields: { state?: string; metrics?: string },
+    expected?: { status: LoopEntry["status"]; updatedAt: number },
+  ): LoopEntry | undefined {
+    return this.withLock(() => {
+      const entry = this.entries.get(id);
+      if (!entry || Date.now() >= entry.expiresAt || entry.workflow || entry.orchestration || entry.taskBacklog) return undefined;
+      if (entry.trigger.type !== "cron" && entry.trigger.type !== "hybrid") return undefined;
+      if (expected && (entry.status !== expected.status || entry.updatedAt !== expected.updatedAt)) return undefined;
+      const now = Date.now();
+      if (now >= entry.expiresAt) return undefined;
+      this.applyReducerEvent({
+        type: "LOOP_JOURNAL_UPDATED",
+        at: now,
+        source: "tool",
+        entityType: "loop",
+        entityId: id,
+        payload: { id, state: fields.state, metrics: fields.metrics },
+      });
+      return this.entries.get(id);
+    });
+  }
+
   stopDynamic(
     id: string,
     status: "completed" | "paused",

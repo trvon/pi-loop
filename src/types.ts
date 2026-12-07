@@ -59,6 +59,7 @@ export interface DynamicLoopState {
   nextWakeAt?: number;
   awaitingUpdate?: boolean;
   lastUpdatedAt?: number;
+  idleNoProgressStreak?: number;
 }
 
 export type OrchestrationStatus = "active" | "needs_attention" | "completed" | "cancelled";
@@ -373,6 +374,12 @@ export interface WorkflowRunState {
   lastTransition?: WorkflowTransitionRecord;
 }
 
+export interface LoopJournal {
+  state?: string;
+  metrics?: string;
+  updatedAt: number;
+}
+
 export interface LoopEntry {
   id: string;
   prompt: string;
@@ -388,6 +395,7 @@ export interface LoopEntry {
   maxFires?: number;
   fireCount?: number;
   pause?: LoopPauseRecord;
+  journal?: LoopJournal;
   dynamic?: DynamicLoopState;
   workflow?: WorkflowRunState;
   orchestration?: OrchestrationState;

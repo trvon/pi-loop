@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { computeIdleCooldownMs } from "../idle-cooldown.js";
 import { parseLoopDurationMs } from "../loop-expiry.js";
 import { formatTrigger } from "../loop-format.js";
 import { parseInterval } from "../loop-parse.js";
@@ -29,6 +30,11 @@ interface LoopStoreLike {
     id: string,
     fields: { prompt?: string; dynamic: Partial<NonNullable<LoopEntry["dynamic"]>> },
     expected?: { status: LoopEntry["status"]; iteration: number; updatedAt: number },
+  ): LoopEntry | undefined;
+  updateJournal(
+    id: string,
+    fields: { state?: string; metrics?: string },
+    expected?: { status: LoopEntry["status"]; updatedAt: number },
   ): LoopEntry | undefined;
   stopDynamic(
     id: string,
@@ -69,6 +75,8 @@ export interface LoopToolsOptions {
   isTaskSystemReady: () => boolean;
   onDynamicLoopActivated?: (entry: LoopEntry) => void;
   cancelOrchestration?: (id: string, action: "pause" | "delete") => Promise<OrchestrationCancellation>;
+  minIdleCooldownMs?: number;
+  consumeSubstantiveToolActivity?: () => boolean;
 }
 
 function validateTrigger(trigger: Trigger): string | null {
@@ -93,10 +101,52 @@ function validateTrigger(trigger: Trigger): string | null {
   return null;
 }
 
+const KNOWN_EVENT_SOURCES = new Set([
+  "tool_execution_start",
+  "tool_execution_end",
+  "agent_start",
+  "agent_end",
+  "turn_start",
+  "turn_end",
+  "session_start",
+  "session_shutdown",
+  "session_switch",
+  "before_agent_start",
+  "message_start",
+  "message_end",
+  "tasks:created",
+  "tasks:updated",
+  "tasks:completed",
+  "tasks:deleted",
+  "tasks:backlog_empty",
+  "monitor:started",
+  "monitor:output",
+  "monitor:done",
+  "monitor:finished",
+  "monitor:timeout",
+  "loop:fire",
+  "loops:expired",
+  "loops:autodeleted",
+  "loops:circuit_breaker",
+  "subagents:ready",
+  "subagents:started",
+  "subagents:completed",
+  "subagents:failed",
+  "subagent:async-started",
+  "subagent:async-complete",
+]);
+
+function normalizeIntervalTrigger(input: string): string | undefined {
+  const match = input.trim().match(/^(?:interval|every)\s*:?\s*(\d+\s*[smhd])$/i);
+  return match?.[1];
+}
+
 function inferTriggerType(input: string): "cron" | "event" | "hybrid" {
-  if (input.includes("hybrid") || (input.includes("cron") && input.includes("event"))) return "hybrid";
-  if (/^\d+\s*[smhd]$/i.test(input.trim())) return "cron";
-  if (/^(\*|\d+)/.test(input.trim()) && input.trim().split(/\s+/).length === 5) return "cron";
+  const trimmed = input.trim();
+  if (normalizeIntervalTrigger(trimmed)) return "cron";
+  if (trimmed.includes("hybrid") || (trimmed.includes("cron") && trimmed.includes("event"))) return "hybrid";
+  if (/^\d+\s*[smhd]$/i.test(trimmed)) return "cron";
+  if (/^(\*|\d+)/.test(trimmed) && trimmed.split(/\s+/).length === 5) return "cron";
   return "event";
 }
 
@@ -124,11 +174,20 @@ interface LoopUpdateParams {
   prompt?: string;
 }
 
-function resolveNextWakeAt(nextInterval?: string): { nextWakeAt?: number; error?: string } {
-  if (!nextInterval) return { nextWakeAt: undefined };
-  const parsedDelayMs = parseDelayMs(nextInterval);
-  if (!parsedDelayMs) return { error: `Invalid nextInterval "${nextInterval}". Use formats like 3m, 30s, or 1h.` };
-  return { nextWakeAt: Date.now() + parsedDelayMs };
+function resolveNextWakeAt(
+  nextInterval: string | undefined,
+  minIdleCooldownMs: number,
+  noProgressStreak: number,
+  now: number,
+): { nextWakeAt?: number; error?: string; explicit: boolean } {
+  if (nextInterval) {
+    const parsedDelayMs = parseDelayMs(nextInterval);
+    if (!parsedDelayMs) return { error: `Invalid nextInterval "${nextInterval}". Use formats like 3m, 30s, or 1h.`, explicit: true };
+    const effectiveDelayMs = minIdleCooldownMs > 0 ? Math.max(parsedDelayMs, minIdleCooldownMs) : parsedDelayMs;
+    return { nextWakeAt: now + effectiveDelayMs, explicit: true };
+  }
+  const cooldownMs = computeIdleCooldownMs(minIdleCooldownMs, noProgressStreak);
+  return { nextWakeAt: cooldownMs > 0 ? now + cooldownMs : undefined, explicit: false };
 }
 
 
@@ -151,13 +210,22 @@ function continueDynamicLoop(
   entry: LoopEntry & { dynamic: NonNullable<LoopEntry["dynamic"]> },
   store: LoopStoreLike,
   triggerSystem: TriggerSystemLike,
-): { applied: boolean; message: string } {
-  if (Date.now() >= entry.expiresAt) {
+  minIdleCooldownMs: number,
+  consumeSubstantiveToolActivity?: () => boolean,
+): { applied: boolean; message: string; nextWakeAt?: number } {
+  const now = Date.now();
+  if (now >= entry.expiresAt) {
     return { applied: false, message: `Loop #${params.id} has expired; recreate it explicitly if work remains.` };
   }
-  const { nextWakeAt, error } = resolveNextWakeAt(params.nextInterval);
+  const stateChanged = params.state !== undefined && params.state !== entry.dynamic.state;
+  const metricsChanged = params.metrics !== undefined && params.metrics !== entry.dynamic.metrics;
+  const hadToolCalls = consumeSubstantiveToolActivity?.() ?? false;
+  const madeProgress = hadToolCalls || stateChanged || metricsChanged;
+  const nextStreak = madeProgress ? 0 : (entry.dynamic.idleNoProgressStreak ?? 0) + 1;
+
+  const { nextWakeAt, error, explicit } = resolveNextWakeAt(params.nextInterval, minIdleCooldownMs, nextStreak, now);
   if (error) return { applied: false, message: error };
-  if (nextWakeAt !== undefined && nextWakeAt >= entry.expiresAt) {
+  if (explicit && nextWakeAt !== undefined && nextWakeAt >= entry.expiresAt) {
     return { applied: false, message: `nextInterval exceeds loop #${params.id}'s remaining lifetime.` };
   }
 
@@ -172,7 +240,8 @@ function continueDynamicLoop(
       iteration: (entry.dynamic.iteration ?? 0) + 1,
       nextWakeAt,
       awaitingUpdate: false,
-      lastUpdatedAt: Date.now(),
+      lastUpdatedAt: now,
+      idleNoProgressStreak: nextStreak,
     },
   }, {
     status: entry.status,
@@ -184,7 +253,7 @@ function continueDynamicLoop(
   }
   triggerSystem.remove(params.id);
   triggerSystem.add(updated);
-  return { applied: true, message: formatDynamicUpdateResult(params.id, updated.dynamic?.iteration, nextWakeAt, resumed) };
+  return { applied: true, message: formatDynamicUpdateResult(params.id, updated.dynamic?.iteration, nextWakeAt, resumed), nextWakeAt };
 }
 
 function stopDynamicLoop(
@@ -221,6 +290,8 @@ export function registerLoopTools(options: LoopToolsOptions): void {
     isTaskSystemReady,
     onDynamicLoopActivated,
     cancelOrchestration,
+    minIdleCooldownMs = 0,
+    consumeSubstantiveToolActivity,
   } = options;
 
   registerTool({
@@ -251,6 +322,13 @@ export function registerLoopTools(options: LoopToolsOptions): void {
 
       let trigger: Trigger;
       const inferred = triggerType ?? inferTriggerType(triggerInput);
+      const loopNotCreated = (message: string) => Promise.resolve(textResult(message, {
+        kind: "loop",
+        action: "create",
+        tone: "error",
+        summary: "Loop was not created",
+        expanded: [message],
+      }));
 
       if (inferred === "idle") {
         if (triggerInput.trim().toLowerCase() !== "idle") {
@@ -265,20 +343,39 @@ export function registerLoopTools(options: LoopToolsOptions): void {
         }
         trigger = { type: "dynamic" };
       } else if (inferred === "cron") {
-        const parsed = parseInterval(triggerInput);
-        trigger = { type: "cron", schedule: parsed.cron };
+        const normalized = normalizeIntervalTrigger(triggerInput) ?? triggerInput;
+        try {
+          const parsed = parseInterval(normalized);
+          trigger = { type: "cron", schedule: parsed.cron };
+        } catch (error) {
+          return loopNotCreated(error instanceof Error ? error.message : String(error));
+        }
       } else if (inferred === "event") {
-        trigger = { type: "event", source: triggerInput };
+        const trimmedEvent = triggerInput.trim();
+        if (triggerType === undefined && trimmedEvent.length > 0 && !KNOWN_EVENT_SOURCES.has(trimmedEvent)) {
+          if (trimmedEvent.toLowerCase() === "idle") {
+            return loopNotCreated('Idle loops require trigger "idle" with triggerType "idle".');
+          }
+          return loopNotCreated(
+            `Unrecognized trigger "${trimmedEvent}". Use a duration ("5m", "1h"), 5-field cron ("0 9 * * 1-5"), "idle" with triggerType "idle", or set triggerType: "event" explicitly for custom event sources.`,
+          );
+        }
+        trigger = { type: "event", source: trimmedEvent };
       } else {
-        const cronPart = triggerInput.match(/cron:?\s*(\S+)/)?.[1] || triggerInput;
+        const rawCronPart = triggerInput.match(/cron:?\s*(\S+)/)?.[1] || triggerInput;
+        const cronPart = normalizeIntervalTrigger(rawCronPart) ?? rawCronPart;
         const eventPart = triggerInput.match(/event:?\s*(\S+)/)?.[1];
-        const parsed = parseInterval(cronPart);
-        trigger = {
-          type: "hybrid",
-          cron: parsed.cron,
-          event: { source: eventPart || "tool_execution_start" },
-          debounceMs: debounceMs ?? 30000,
-        };
+        try {
+          const parsed = parseInterval(cronPart);
+          trigger = {
+            type: "hybrid",
+            cron: parsed.cron,
+            event: { source: eventPart || "tool_execution_start" },
+            debounceMs: debounceMs ?? 30000,
+          };
+        } catch (error) {
+          return loopNotCreated(error instanceof Error ? error.message : String(error));
+        }
       }
 
       const validationError = validateTrigger(trigger);
@@ -493,6 +590,50 @@ export function registerLoopTools(options: LoopToolsOptions): void {
           kind: "loop", action: "update", tone: "error", summary: `Loop #${params.id} update rejected`, expanded: [message],
         }));
       }
+      if (entry.trigger.type === "cron" || entry.trigger.type === "hybrid") {
+        const rejectScheduled = (message: string) => Promise.resolve(textResult(message, {
+          kind: "loop", action: "update", tone: "error", code: "unsupported_for_scheduled_loop",
+          summary: `Loop #${params.id} update rejected`, expanded: [message],
+        }));
+        if (entry.taskBacklog) {
+          return rejectScheduled(`unsupported_for_scheduled_loop: Loop #${params.id} is a backlog worker; use TaskUpdate for task progress.`);
+        }
+        if (params.status !== "continue" || params.nextInterval !== undefined || params.doneCriteria !== undefined || params.prompt !== undefined) {
+          return rejectScheduled(
+            `unsupported_for_scheduled_loop: Loop #${params.id} is a scheduled loop. Use status="continue" with state/metrics to journal progress, LoopDelete to pause or delete it, or a dynamic (triggerType: "idle") loop for nextInterval/doneCriteria.`,
+          );
+        }
+        if (params.state === undefined && params.metrics === undefined) {
+          return rejectScheduled(
+            `unsupported_for_scheduled_loop: Provide state and/or metrics to journal progress on scheduled loop #${params.id}.`,
+          );
+        }
+        if (Date.now() >= entry.expiresAt) {
+          return rejectScheduled(`Loop #${params.id} has expired; recreate it explicitly if work remains.`);
+        }
+        const journaled = store.updateJournal(params.id, { state: params.state, metrics: params.metrics }, {
+          status: entry.status,
+          updatedAt: entry.updatedAt,
+        });
+        if (!journaled) {
+          return Promise.resolve(textResult(`Loop #${params.id} changed while the update was applied; inspect LoopList and retry.`, {
+            kind: "loop", action: "update", tone: "error", summary: `Loop #${params.id} update rejected`, expanded: [],
+          }));
+        }
+        updateWidget();
+        const summaryLines = [
+          `Scheduled loop #${params.id} journal updated`,
+          ...(journaled.journal?.state ? [`State: ${journaled.journal.state}`] : []),
+          ...(journaled.journal?.metrics ? [`Metrics: ${journaled.journal.metrics}`] : []),
+        ];
+        return Promise.resolve(textResult(summaryLines.join("\n"), {
+          kind: "loop",
+          action: "update",
+          tone: "success",
+          summary: `Loop #${params.id} journaled`,
+          expanded: summaryLines.slice(1),
+        }));
+      }
       if (entry.trigger.type !== "dynamic" || !entry.dynamic) {
         return Promise.resolve(textResult(`Loop #${params.id} is not a dynamic loop`, {
           kind: "loop", action: "update", tone: "error", summary: `Loop #${params.id} is not dynamic`, expanded: ["Use LoopUpdate only for dynamic loops."],
@@ -501,7 +642,7 @@ export function registerLoopTools(options: LoopToolsOptions): void {
 
       const dynamicEntry = entry as LoopEntry & { dynamic: NonNullable<LoopEntry["dynamic"]> };
       const outcome = params.status === "continue"
-        ? continueDynamicLoop(params, dynamicEntry, store, triggerSystem)
+        ? continueDynamicLoop(params, dynamicEntry, store, triggerSystem, minIdleCooldownMs, consumeSubstantiveToolActivity)
         : stopDynamicLoop(params, dynamicEntry, store, triggerSystem);
       if (!outcome.applied) {
         return Promise.resolve(textResult(outcome.message, {
