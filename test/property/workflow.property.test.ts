@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { WorkflowDefinition } from "../../src/types.js";
+import { reduceLoopState } from "../../src/loop-reducer.js";
+import type { LoopPauseKind, WorkflowAdmissionRecord, WorkflowDefinition } from "../../src/types.js";
 import { createWorkflowRun, transitionWorkflowRun } from "../../src/workflow-reducer.js";
 import { reviseWorkflowRun } from "../../src/workflow-revision.js";
 import { propertyOptions } from "./config.js";
@@ -306,6 +307,125 @@ describe("workflow properties", () => {
               run = revised.run;
             }
           });
+        },
+      ),
+      propertyOptions(),
+    );
+  });
+
+  it("gates paused-terminal transitions on valid admission records and rejects invalid ones state-preservingly", () => {
+    const pausedDef: WorkflowDefinition = {
+      version: 1,
+      initialState: "work",
+      states: {
+        work: { prompt: "Do work.", on: { blocked: "blocked", done: "done" } },
+        blocked: { prompt: "Paused on blocker.", terminal: "paused" },
+        done: { prompt: "Done.", terminal: "completed" },
+      },
+    };
+    const admissionCase = fc.oneof(
+      fc.record({
+        valid: fc.constant(true as const),
+        record: fc.record<WorkflowAdmissionRecord>({
+          claimClass: fc.constantFrom("environmental", "user_authority"),
+          provider: fc.stringMatching(/^[a-z][a-z0-9_-]{0,15}$/),
+          subject: fc.stringMatching(/^[a-z][a-z0-9_.:-]{0,24}$/),
+          fact: fc.stringMatching(/^[a-z][a-z0-9_]{0,15}$/),
+          expected: fc.oneof(fc.boolean(), fc.integer({ min: -100, max: 100 }), fc.constant(null), fc.string({ maxLength: 32 })),
+          observations: fc.array(fc.stringMatching(/^[a-z0-9@._-]{1,20}$/), { minLength: 1, maxLength: 4 }),
+          decidedAt: fc.integer({ min: 1, max: 1_000_000 }),
+        }),
+      }),
+      fc.constantFrom<
+        { valid: false; record: WorkflowAdmissionRecord | undefined }
+      >(
+        { valid: false, record: undefined },
+        { valid: false, record: { claimClass: "environmental", provider: "", subject: "s", fact: "f", expected: true, observations: ["p@1"], decidedAt: 1 } },
+        { valid: false, record: { claimClass: "environmental", provider: "p", subject: "s", fact: "f", expected: true, observations: [], decidedAt: 1 } },
+        { valid: false, record: { claimClass: "environmental", provider: "p", subject: "s", fact: "f", expected: Number.NaN, observations: ["p@1"], decidedAt: 1 } },
+      ),
+    );
+
+    fc.assert(
+      fc.property(admissionCase, ({ valid, record }) => {
+        const run = createWorkflowRun(pausedDef, 0);
+        const before = structuredClone(run);
+        const result = transitionWorkflowRun(run, { outcome: "blocked", evidence: "blocked", admission: record }, 10);
+        expect(result.applied).toBe(valid);
+        expect(run).toEqual(before);
+        if (result.applied) {
+          expect(result.terminal).toBe("paused");
+          expect(result.run.currentState).toBe("blocked");
+          expect(result.run.lastTransition?.admission).toEqual(record);
+        }
+      }),
+      propertyOptions(),
+    );
+  });
+
+  it("permits reissue_state on paused workflows only for administrative pauses", () => {
+    const actor = { sessionId: "session-a", runtimeId: "runtime-a" };
+    const taskDef: WorkflowDefinition = {
+      version: 1,
+      initialState: "work",
+      states: {
+        work: { prompt: "Original.", task: { subject: "Work", description: "Do work." }, on: { done: "done" } },
+        done: { prompt: "Done.", terminal: "completed" },
+      },
+    };
+    fc.assert(
+      fc.property(
+        fc.constantFrom<LoopPauseKind>("administrative", "controller_limit", "semantic_terminal", "orchestration_settlement"),
+        fc.stringMatching(/^[A-Za-z][A-Za-z0-9 .-]{1,30}$/),
+        (pauseKind, nextPrompt) => {
+          let state = reduceLoopState(
+            { nextId: 1, loopsById: {} },
+            {
+              type: "LOOP_CREATED",
+              at: 1,
+              source: "tool",
+              payload: { prompt: "Work", trigger: { type: "dynamic" }, recurring: true, workflow: taskDef, actor, expiresAt: 100_000 },
+            },
+          ).state;
+          state = reduceLoopState(state, {
+            type: "LOOP_PAUSED",
+            at: 2,
+            source: "system",
+            payload: { id: "1", kind: pauseKind, reason: `paused (${pauseKind})` },
+          }).state;
+          const before = structuredClone(state);
+          const revised = reduceLoopState(state, {
+            type: "LOOP_WORKFLOW_REVISED",
+            at: 3,
+            source: "tool",
+            payload: {
+              id: "1",
+              expectedRevision: 1,
+              expectedState: "work",
+              expectedTransitionSeq: 0,
+              reason: "Reissue paused instructions",
+              changes: [{ op: "reissue_state", stateId: "work", prompt: nextPrompt }],
+              actor,
+            },
+          });
+
+          expect(state).toEqual(before);
+          if (pauseKind === "administrative") {
+            expect(revised.effects.some((effect) => effect.type === "PERSIST_LOOP")).toBe(true);
+            expect(revised.state.loopsById["1"]?.workflow?.definitionRevision).toBe(2);
+            expect(revised.state.loopsById["1"]?.workflow?.activeExecution?.id).toBe("work:0:r2");
+          } else {
+            expect(revised.state).toBe(state);
+            expect(revised.effects).toEqual([{
+              type: "WORKFLOW_REVISION_REJECTED",
+              entityType: "loop",
+              entityId: "1",
+              payload: {
+                error: expect.any(String),
+                failure: { code: "workflow_paused", message: expect.any(String) },
+              },
+            }]);
+          }
         },
       ),
       propertyOptions(),
