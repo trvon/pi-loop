@@ -212,6 +212,39 @@ describe("LoopCreate", () => {
     expect(h.store.get("1")?.trigger).toEqual({ type: "event", source: "tool_execution_start" });
   });
 
+  it("normalizes interval/every prefixed durations into cron triggers", async () => {
+    for (const trigger of ["interval 4m", "interval: 4m", "every 5m", "every: 1h"]) {
+      const local = setup();
+      const result = await local.result("LoopCreate", { trigger, prompt: "poll" });
+      expect(result.details).toMatchObject({ tone: "success" });
+      expect(local.store.get("1")?.trigger.type).toBe("cron");
+    }
+  });
+
+  it("rejects unknown implicit event strings unless triggerType event is explicit", async () => {
+    const rejected = await h.result("LoopCreate", { trigger: "interval soon", prompt: "poll" });
+    expect(rejected.details).toMatchObject({ tone: "error", summary: "Loop was not created" });
+    expect(rejected.content[0].text).toContain('triggerType: "event"');
+    expect(h.store.list()).toHaveLength(0);
+    expect(h.triggerSystem.add).not.toHaveBeenCalled();
+
+    const rejectedEventPrefix = await h.result("LoopCreate", { trigger: "event: custom-signal", prompt: "react" });
+    expect(rejectedEventPrefix.details).toMatchObject({ tone: "error", summary: "Loop was not created" });
+    expect(h.store.list()).toHaveLength(0);
+
+    // Explicit triggerType: "event" still permits custom event sources (control)
+    const explicit = await h.result("LoopCreate", { trigger: "custom:signal", triggerType: "event", prompt: "react" });
+    expect(explicit.details).toMatchObject({ tone: "success" });
+    expect(h.store.get("1")?.trigger).toEqual({ type: "event", source: "custom:signal" });
+  });
+
+  it("returns a structured error when explicit cron trigger cannot be parsed", async () => {
+    const result = await h.result("LoopCreate", { trigger: "interval soon", triggerType: "cron", prompt: "poll" });
+    expect(result.details).toMatchObject({ tone: "error", summary: "Loop was not created" });
+    expect(result.content[0].text).toContain("Cannot parse interval");
+    expect(h.store.list()).toHaveLength(0);
+  });
+
   it("persists readOnly and maxFires flags", async () => {
     await h.text("LoopCreate", { trigger: "5m", prompt: "poll", triggerType: "cron", readOnly: true, maxFires: 20 });
     const entry = h.store.get("1");

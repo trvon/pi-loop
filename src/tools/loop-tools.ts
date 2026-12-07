@@ -93,10 +93,51 @@ function validateTrigger(trigger: Trigger): string | null {
   return null;
 }
 
+const KNOWN_EVENT_SOURCES = new Set([
+  "tool_execution_start",
+  "tool_execution_end",
+  "agent_start",
+  "agent_end",
+  "turn_start",
+  "turn_end",
+  "session_start",
+  "session_shutdown",
+  "session_switch",
+  "before_agent_start",
+  "message_start",
+  "message_end",
+  "tasks:created",
+  "tasks:updated",
+  "tasks:completed",
+  "tasks:deleted",
+  "tasks:backlog_empty",
+  "monitor:started",
+  "monitor:output",
+  "monitor:done",
+  "monitor:finished",
+  "monitor:timeout",
+  "loop:fire",
+  "loops:expired",
+  "loops:autodeleted",
+  "subagents:ready",
+  "subagents:started",
+  "subagents:completed",
+  "subagents:failed",
+  "subagent:async-started",
+  "subagent:async-complete",
+]);
+
+function normalizeIntervalTrigger(input: string): string | undefined {
+  const match = input.trim().match(/^(?:interval|every)\s*:?\s*(\d+\s*[smhd])$/i);
+  return match?.[1];
+}
+
 function inferTriggerType(input: string): "cron" | "event" | "hybrid" {
-  if (input.includes("hybrid") || (input.includes("cron") && input.includes("event"))) return "hybrid";
-  if (/^\d+\s*[smhd]$/i.test(input.trim())) return "cron";
-  if (/^(\*|\d+)/.test(input.trim()) && input.trim().split(/\s+/).length === 5) return "cron";
+  const trimmed = input.trim();
+  if (normalizeIntervalTrigger(trimmed)) return "cron";
+  if (trimmed.includes("hybrid") || (trimmed.includes("cron") && trimmed.includes("event"))) return "hybrid";
+  if (/^\d+\s*[smhd]$/i.test(trimmed)) return "cron";
+  if (/^(\*|\d+)/.test(trimmed) && trimmed.split(/\s+/).length === 5) return "cron";
   return "event";
 }
 
@@ -251,6 +292,13 @@ export function registerLoopTools(options: LoopToolsOptions): void {
 
       let trigger: Trigger;
       const inferred = triggerType ?? inferTriggerType(triggerInput);
+      const loopNotCreated = (message: string) => Promise.resolve(textResult(message, {
+        kind: "loop",
+        action: "create",
+        tone: "error",
+        summary: "Loop was not created",
+        expanded: [message],
+      }));
 
       if (inferred === "idle") {
         if (triggerInput.trim().toLowerCase() !== "idle") {
@@ -265,20 +313,39 @@ export function registerLoopTools(options: LoopToolsOptions): void {
         }
         trigger = { type: "dynamic" };
       } else if (inferred === "cron") {
-        const parsed = parseInterval(triggerInput);
-        trigger = { type: "cron", schedule: parsed.cron };
+        const normalized = normalizeIntervalTrigger(triggerInput) ?? triggerInput;
+        try {
+          const parsed = parseInterval(normalized);
+          trigger = { type: "cron", schedule: parsed.cron };
+        } catch (error) {
+          return loopNotCreated(error instanceof Error ? error.message : String(error));
+        }
       } else if (inferred === "event") {
-        trigger = { type: "event", source: triggerInput };
+        const trimmedEvent = triggerInput.trim();
+        if (triggerType === undefined && trimmedEvent.length > 0 && !KNOWN_EVENT_SOURCES.has(trimmedEvent)) {
+          if (trimmedEvent.toLowerCase() === "idle") {
+            return loopNotCreated('Idle loops require trigger "idle" with triggerType "idle".');
+          }
+          return loopNotCreated(
+            `Unrecognized trigger "${trimmedEvent}". Use a duration ("5m", "1h"), 5-field cron ("0 9 * * 1-5"), "idle" with triggerType "idle", or set triggerType: "event" explicitly for custom event sources.`,
+          );
+        }
+        trigger = { type: "event", source: trimmedEvent };
       } else {
-        const cronPart = triggerInput.match(/cron:?\s*(\S+)/)?.[1] || triggerInput;
+        const rawCronPart = triggerInput.match(/cron:?\s*(\S+)/)?.[1] || triggerInput;
+        const cronPart = normalizeIntervalTrigger(rawCronPart) ?? rawCronPart;
         const eventPart = triggerInput.match(/event:?\s*(\S+)/)?.[1];
-        const parsed = parseInterval(cronPart);
-        trigger = {
-          type: "hybrid",
-          cron: parsed.cron,
-          event: { source: eventPart || "tool_execution_start" },
-          debounceMs: debounceMs ?? 30000,
-        };
+        try {
+          const parsed = parseInterval(cronPart);
+          trigger = {
+            type: "hybrid",
+            cron: parsed.cron,
+            event: { source: eventPart || "tool_execution_start" },
+            debounceMs: debounceMs ?? 30000,
+          };
+        } catch (error) {
+          return loopNotCreated(error instanceof Error ? error.message : String(error));
+        }
       }
 
       const validationError = validateTrigger(trigger);
