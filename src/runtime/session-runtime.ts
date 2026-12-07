@@ -55,6 +55,8 @@ export interface SessionRuntimeOptions {
     generation: number,
   ) => void;
   onSubstantiveToolExecution?: () => void;
+  onTurnEnd?: (usage?: { cacheRead?: number; cacheWrite?: number }) => void;
+  onSessionReset?: () => void;
 }
 
 export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): void {
@@ -88,6 +90,8 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     isContextCurrent,
     emitLoopExpired,
     onSubstantiveToolExecution,
+    onTurnEnd,
+    onSessionReset,
   } = options;
 
   let storeUpgraded = false;
@@ -252,6 +256,7 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     getTriggerSystem().stop();
     stopHeartbeat();
     releaseTaskBacklogWakes();
+    onSessionReset?.();
     notificationRuntime.clear("session_shutdown");
     await Promise.all([shutdownMonitors(), shutdownOrchestrations()]);
     setSessionId(undefined);
@@ -267,6 +272,7 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     stopHeartbeat();
     notificationRuntime.clear("session_switch");
     releaseTaskBacklogWakes();
+    onSessionReset?.();
     await Promise.all([shutdownMonitors(), shutdownOrchestrations()]);
     setSessionId(undefined);
     storeUpgraded = false;
@@ -305,5 +311,10 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     if (!/^\s*git\s+commit\b/i.test(command)) return;
 
     await cleanDoneTasks();
+  });
+
+  pi.on("turn_end", (event: unknown) => {
+    const typed = event as { message?: { usage?: { cacheRead?: number; cacheWrite?: number } } } | undefined;
+    onTurnEnd?.(typed?.message?.usage);
   });
 }

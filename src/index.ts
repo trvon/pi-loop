@@ -40,6 +40,7 @@ import { createTaskProviderRuntime, type TaskProviderRuntime } from "./runtime/t
 import { createWorkflowVerifier } from "./runtime/verify-runner.js";
 import { createMonitorWorkflowAdmissionProvider } from "./runtime/workflow-admission-providers.js";
 import { CronScheduler } from "./scheduler.js";
+import { createSessionCircuitBreaker, resolveSessionCircuitBreakerLimits } from "./session-circuit-breaker.js";
 import { LoopStore } from "./store.js";
 import { registerLoopTools } from "./tools/loop-tools.js";
 import { registerMonitorTools } from "./tools/monitor-tools.js";
@@ -74,6 +75,7 @@ export default function (pi: ExtensionAPI) {
   const defaultLoopExpiryMs = resolveDefaultLoopExpiryMs(process.env.PI_LOOP_EXPIRES_IN);
   const defaultMinIdleCooldownMs = resolveMinIdleCooldownMs(process.env.PI_LOOP_MIN_IDLE_COOLDOWN);
   const defaultOrchestrationPacing = resolveDefaultPacing(process.env.PI_LOOP_PACING);
+  const circuitBreaker = createSessionCircuitBreaker(resolveSessionCircuitBreakerLimits(process.env));
   let substantiveToolUsedSinceWake = false;
 
   let store = new LoopStore(resolveLoopStorePath(getScopeOptions()), defaultLoopExpiryMs);
@@ -312,6 +314,10 @@ export default function (pi: ExtensionAPI) {
     promptOverride?: string,
   ): boolean {
     if (!isCurrentExtensionContext()) return false;
+    if (circuitBreaker.isTripped()) {
+      debug(`loop:fire #${entry.id} — suppressed by session circuit breaker`);
+      return false;
+    }
     const expirySource = origin === "monitor" ? "monitor" : "scheduler";
     const retireIfExpired = () => {
       const expired = store.expireEntry(entry.id, Date.now(), { createdAt: entry.createdAt, expiresAt: entry.expiresAt });
@@ -517,6 +523,29 @@ export default function (pi: ExtensionAPI) {
     },
     onSubstantiveToolExecution: () => {
       substantiveToolUsedSinceWake = true;
+    },
+    onTurnEnd: (usage) => {
+      const trip = circuitBreaker.recordTurn(usage);
+      if (!trip) return;
+      const reason = trip.kind === "turns"
+        ? `session turn circuit breaker reached (${trip.observed}/${trip.limit})`
+        : `session cache-token circuit breaker reached (${trip.observed}/${trip.limit})`;
+      debug(`circuit breaker tripped: ${reason}`);
+      for (const entry of store.list()) {
+        if (entry.status !== "active" || entry.orchestration) continue;
+        store.pause(entry.id, "controller_limit", reason);
+        triggerSystem.remove(entry.id);
+      }
+      widget.update();
+      try {
+        pi.events.emit("loops:circuit_breaker", { ...trip, reason, sessionGeneration });
+      } catch (error) {
+        debug("loops:circuit_breaker — event listener failed", error);
+      }
+    },
+    onSessionReset: () => {
+      circuitBreaker.reset();
+      substantiveToolUsedSinceWake = false;
     },
   });
 

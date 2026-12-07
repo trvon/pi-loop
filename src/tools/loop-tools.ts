@@ -127,6 +127,7 @@ const KNOWN_EVENT_SOURCES = new Set([
   "loop:fire",
   "loops:expired",
   "loops:autodeleted",
+  "loops:circuit_breaker",
   "subagents:ready",
   "subagents:started",
   "subagents:completed",

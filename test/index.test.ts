@@ -2673,6 +2673,78 @@ describe("dynamic loop pump", () => {
     }
   });
 
+  it("trips session circuit breaker on PI_LOOP_MAX_TURNS and PI_LOOP_MAX_CACHE_TOKENS", async () => {
+    const prevTurns = process.env.PI_LOOP_MAX_TURNS;
+    const prevCache = process.env.PI_LOOP_MAX_CACHE_TOKENS;
+    const prevCooldown = process.env.PI_LOOP_MIN_IDLE_COOLDOWN;
+    try {
+      process.env.PI_LOOP_MAX_TURNS = "0";
+      expect(() => extension(createMockPi().pi as any)).toThrow(/Invalid PI_LOOP_MAX_TURNS/);
+      delete process.env.PI_LOOP_MAX_TURNS;
+
+      process.env.PI_LOOP_MAX_CACHE_TOKENS = "not-a-number";
+      expect(() => extension(createMockPi().pi as any)).toThrow(/Invalid PI_LOOP_MAX_CACHE_TOKENS/);
+
+      // Turn limit trips after 2 turns and pauses active loops without firing again
+      process.env.PI_LOOP_MAX_TURNS = "2";
+      delete process.env.PI_LOOP_MAX_CACHE_TOKENS;
+      process.env.PI_LOOP_MIN_IDLE_COOLDOWN = "0";
+      const trippedEvents: unknown[] = [];
+      const h1 = createMockPi();
+      h1.pi.events.on("loops:circuit_breaker", (payload) => trippedEvents.push(payload));
+      extension(h1.pi as any);
+      await vi.advanceTimersByTimeAsync(6100);
+      await Promise.resolve();
+
+      const ctx = makeCtx();
+      for (const handler of h1.extensionHandlers.get("turn_start") ?? []) await handler(null, ctx);
+      await h1.commandMap.get("loop")!.handler?.("bounded turn loop", ctx);
+      await Promise.resolve();
+      expect(h1.sentMessages).toHaveLength(1);
+
+      for (const handler of h1.extensionHandlers.get("turn_end") ?? []) await handler({ message: {} }, ctx);
+      expect(trippedEvents).toHaveLength(0);
+      for (const handler of h1.extensionHandlers.get("turn_end") ?? []) await handler({ message: {} }, ctx);
+      expect(trippedEvents).toHaveLength(1);
+      expect(trippedEvents[0]).toMatchObject({ kind: "turns", observed: 2, limit: 2 });
+
+      // Loop was paused by controller_limit and no further wake is sent
+      const listed = await h1.toolMap.get("LoopList")!.execute?.("list", {});
+      expect(listed?.content[0]?.text).toContain("[paused]");
+      expect(listed?.content[0]?.text).toContain("[pause:controller_limit]");
+      expect(h1.sentMessages).toHaveLength(1);
+
+      // Cache token limit trips when cumulative cacheRead + cacheWrite reaches cap
+      delete process.env.PI_LOOP_MAX_TURNS;
+      process.env.PI_LOOP_MAX_CACHE_TOKENS = "1000";
+      const cacheTrips: unknown[] = [];
+      const h2 = createMockPi();
+      h2.pi.events.on("loops:circuit_breaker", (payload) => cacheTrips.push(payload));
+      extension(h2.pi as any);
+      await vi.advanceTimersByTimeAsync(6100);
+      await Promise.resolve();
+
+      for (const handler of h2.extensionHandlers.get("turn_start") ?? []) await handler(null, ctx);
+      await h2.toolMap.get("LoopCreate")!.execute?.("c1", { trigger: "5m", prompt: "poll", triggerType: "cron" });
+      for (const handler of h2.extensionHandlers.get("turn_end") ?? []) {
+        await handler({ message: { usage: { cacheRead: 600, cacheWrite: 200 } } }, ctx);
+      }
+      expect(cacheTrips).toHaveLength(0);
+      for (const handler of h2.extensionHandlers.get("turn_end") ?? []) {
+        await handler({ message: { usage: { cacheRead: 250, cacheWrite: 0 } } }, ctx);
+      }
+      expect(cacheTrips).toHaveLength(1);
+      expect(cacheTrips[0]).toMatchObject({ kind: "cache_tokens", observed: 1050, limit: 1000 });
+    } finally {
+      if (prevTurns === undefined) delete process.env.PI_LOOP_MAX_TURNS;
+      else process.env.PI_LOOP_MAX_TURNS = prevTurns;
+      if (prevCache === undefined) delete process.env.PI_LOOP_MAX_CACHE_TOKENS;
+      else process.env.PI_LOOP_MAX_CACHE_TOKENS = prevCache;
+      if (prevCooldown === undefined) delete process.env.PI_LOOP_MIN_IDLE_COOLDOWN;
+      else process.env.PI_LOOP_MIN_IDLE_COOLDOWN = prevCooldown;
+    }
+  });
+
   it("recovers a queued dynamic wake after a session switch clears in-memory notifications", async () => {
     const { pi, commandMap, extensionHandlers, sentMessages: sentCustomMessages } = createMockPi();
 
