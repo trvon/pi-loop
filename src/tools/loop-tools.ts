@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { computeIdleCooldownMs } from "../idle-cooldown.js";
 import { parseLoopDurationMs } from "../loop-expiry.js";
 import { formatTrigger } from "../loop-format.js";
 import { parseInterval } from "../loop-parse.js";
@@ -69,6 +70,8 @@ export interface LoopToolsOptions {
   isTaskSystemReady: () => boolean;
   onDynamicLoopActivated?: (entry: LoopEntry) => void;
   cancelOrchestration?: (id: string, action: "pause" | "delete") => Promise<OrchestrationCancellation>;
+  minIdleCooldownMs?: number;
+  consumeSubstantiveToolActivity?: () => boolean;
 }
 
 function validateTrigger(trigger: Trigger): string | null {
@@ -165,11 +168,20 @@ interface LoopUpdateParams {
   prompt?: string;
 }
 
-function resolveNextWakeAt(nextInterval?: string): { nextWakeAt?: number; error?: string } {
-  if (!nextInterval) return { nextWakeAt: undefined };
-  const parsedDelayMs = parseDelayMs(nextInterval);
-  if (!parsedDelayMs) return { error: `Invalid nextInterval "${nextInterval}". Use formats like 3m, 30s, or 1h.` };
-  return { nextWakeAt: Date.now() + parsedDelayMs };
+function resolveNextWakeAt(
+  nextInterval: string | undefined,
+  minIdleCooldownMs: number,
+  noProgressStreak: number,
+  now: number,
+): { nextWakeAt?: number; error?: string; explicit: boolean } {
+  if (nextInterval) {
+    const parsedDelayMs = parseDelayMs(nextInterval);
+    if (!parsedDelayMs) return { error: `Invalid nextInterval "${nextInterval}". Use formats like 3m, 30s, or 1h.`, explicit: true };
+    const effectiveDelayMs = minIdleCooldownMs > 0 ? Math.max(parsedDelayMs, minIdleCooldownMs) : parsedDelayMs;
+    return { nextWakeAt: now + effectiveDelayMs, explicit: true };
+  }
+  const cooldownMs = computeIdleCooldownMs(minIdleCooldownMs, noProgressStreak);
+  return { nextWakeAt: cooldownMs > 0 ? now + cooldownMs : undefined, explicit: false };
 }
 
 
@@ -192,13 +204,22 @@ function continueDynamicLoop(
   entry: LoopEntry & { dynamic: NonNullable<LoopEntry["dynamic"]> },
   store: LoopStoreLike,
   triggerSystem: TriggerSystemLike,
-): { applied: boolean; message: string } {
-  if (Date.now() >= entry.expiresAt) {
+  minIdleCooldownMs: number,
+  consumeSubstantiveToolActivity?: () => boolean,
+): { applied: boolean; message: string; nextWakeAt?: number } {
+  const now = Date.now();
+  if (now >= entry.expiresAt) {
     return { applied: false, message: `Loop #${params.id} has expired; recreate it explicitly if work remains.` };
   }
-  const { nextWakeAt, error } = resolveNextWakeAt(params.nextInterval);
+  const stateChanged = params.state !== undefined && params.state !== entry.dynamic.state;
+  const metricsChanged = params.metrics !== undefined && params.metrics !== entry.dynamic.metrics;
+  const hadToolCalls = consumeSubstantiveToolActivity?.() ?? false;
+  const madeProgress = hadToolCalls || stateChanged || metricsChanged;
+  const nextStreak = madeProgress ? 0 : (entry.dynamic.idleNoProgressStreak ?? 0) + 1;
+
+  const { nextWakeAt, error, explicit } = resolveNextWakeAt(params.nextInterval, minIdleCooldownMs, nextStreak, now);
   if (error) return { applied: false, message: error };
-  if (nextWakeAt !== undefined && nextWakeAt >= entry.expiresAt) {
+  if (explicit && nextWakeAt !== undefined && nextWakeAt >= entry.expiresAt) {
     return { applied: false, message: `nextInterval exceeds loop #${params.id}'s remaining lifetime.` };
   }
 
@@ -213,7 +234,8 @@ function continueDynamicLoop(
       iteration: (entry.dynamic.iteration ?? 0) + 1,
       nextWakeAt,
       awaitingUpdate: false,
-      lastUpdatedAt: Date.now(),
+      lastUpdatedAt: now,
+      idleNoProgressStreak: nextStreak,
     },
   }, {
     status: entry.status,
@@ -225,7 +247,7 @@ function continueDynamicLoop(
   }
   triggerSystem.remove(params.id);
   triggerSystem.add(updated);
-  return { applied: true, message: formatDynamicUpdateResult(params.id, updated.dynamic?.iteration, nextWakeAt, resumed) };
+  return { applied: true, message: formatDynamicUpdateResult(params.id, updated.dynamic?.iteration, nextWakeAt, resumed), nextWakeAt };
 }
 
 function stopDynamicLoop(
@@ -262,6 +284,8 @@ export function registerLoopTools(options: LoopToolsOptions): void {
     isTaskSystemReady,
     onDynamicLoopActivated,
     cancelOrchestration,
+    minIdleCooldownMs = 0,
+    consumeSubstantiveToolActivity,
   } = options;
 
   registerTool({
@@ -568,7 +592,7 @@ export function registerLoopTools(options: LoopToolsOptions): void {
 
       const dynamicEntry = entry as LoopEntry & { dynamic: NonNullable<LoopEntry["dynamic"]> };
       const outcome = params.status === "continue"
-        ? continueDynamicLoop(params, dynamicEntry, store, triggerSystem)
+        ? continueDynamicLoop(params, dynamicEntry, store, triggerSystem, minIdleCooldownMs, consumeSubstantiveToolActivity)
         : stopDynamicLoop(params, dynamicEntry, store, triggerSystem);
       if (!outcome.applied) {
         return Promise.resolve(textResult(outcome.message, {

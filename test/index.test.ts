@@ -2533,12 +2533,14 @@ describe("dynamic loop pump", () => {
     expect(sentCustomMessages).toHaveLength(1);
 
     const loopUpdate = toolMap.get("LoopUpdate");
+    const beforeContinue = Date.now();
     await loopUpdate!.execute?.("2", { id: "1", status: "continue", state: "one slice done" });
 
     data = readJsonFile(storePath);
     expect(data.loops[0].dynamic.awaitingUpdate).toBe(false);
-    expect(data.loops[0].dynamic.nextWakeAt).toBeUndefined();
+    expect(data.loops[0].dynamic.nextWakeAt).toBeGreaterThanOrEqual(beforeContinue + 30_000);
 
+    await vi.advanceTimersByTimeAsync(30_000);
     for (const handler of extensionHandlers.get("agent_end") ?? []) {
       await handler(null, ctx);
     }
@@ -2568,6 +2570,7 @@ describe("dynamic loop pump", () => {
         state: `iteration ${iteration}`,
       });
       expect(updated?.content[0]?.text).not.toContain("not found");
+      await vi.advanceTimersByTimeAsync(30_000);
       for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
       await Promise.resolve();
     }
@@ -2586,6 +2589,88 @@ describe("dynamic loop pump", () => {
       nextId: 2,
       loops: [{ id: "1", fireCount: 20 }],
     });
+  });
+
+  it("enforces default 30s minimum idle cooldown and exponential backoff on no-op wakes", async () => {
+    const { pi, commandMap, toolMap, extensionHandlers, sentMessages: sentCustomMessages } = createMockPi();
+
+    extension(pi as any);
+    await vi.advanceTimersByTimeAsync(6100);
+    await Promise.resolve();
+
+    const ctx = makeCtx();
+    for (const handler of extensionHandlers.get("turn_start") ?? []) await handler(null, ctx);
+    await commandMap.get("loop")!.handler?.("idle cooldown regression", ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(1);
+
+    const loopUpdate = toolMap.get("LoopUpdate")!;
+    // Progress update (state changed) -> 30s cooldown, not 0ms immediate refire
+    await loopUpdate.execute?.("u1", { id: "1", status: "continue", state: "progress 1" });
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(29_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(2);
+
+    // No-op update (same state, no tool calls) -> exponential backoff (60s)
+    await loopUpdate.execute?.("u2", { id: "1", status: "continue", state: "progress 1" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(3);
+
+    // Substantive tool execution resets backoff streak back to 30s
+    for (const handler of extensionHandlers.get("tool_execution_end") ?? []) {
+      await handler({ toolName: "bash", isError: false, args: { command: "echo ok" } }, ctx);
+    }
+    await loopUpdate.execute?.("u3", { id: "1", status: "continue", state: "progress 1" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+    await Promise.resolve();
+    expect(sentCustomMessages).toHaveLength(4);
+  });
+
+  it("allows disabling idle cooldown via PI_LOOP_MIN_IDLE_COOLDOWN=0 and rejects invalid values", async () => {
+    const prev = process.env.PI_LOOP_MIN_IDLE_COOLDOWN;
+    try {
+      process.env.PI_LOOP_MIN_IDLE_COOLDOWN = "bogus";
+      const bad = createMockPi();
+      expect(() => extension(bad.pi as any)).toThrow(/Invalid PI_LOOP_MIN_IDLE_COOLDOWN/);
+
+      process.env.PI_LOOP_MIN_IDLE_COOLDOWN = "0";
+      const { pi, commandMap, toolMap, extensionHandlers, sentMessages: sentCustomMessages } = createMockPi();
+      extension(pi as any);
+      await vi.advanceTimersByTimeAsync(6100);
+      await Promise.resolve();
+
+      const ctx = makeCtx();
+      for (const handler of extensionHandlers.get("turn_start") ?? []) await handler(null, ctx);
+      await commandMap.get("loop")!.handler?.("immediate idle control", ctx);
+      await Promise.resolve();
+      expect(sentCustomMessages).toHaveLength(1);
+
+      await toolMap.get("LoopUpdate")!.execute?.("u1", { id: "1", status: "continue" });
+      for (const handler of extensionHandlers.get("agent_end") ?? []) await handler(null, ctx);
+      await Promise.resolve();
+      expect(sentCustomMessages).toHaveLength(2);
+    } finally {
+      if (prev === undefined) delete process.env.PI_LOOP_MIN_IDLE_COOLDOWN;
+      else process.env.PI_LOOP_MIN_IDLE_COOLDOWN = prev;
+    }
   });
 
   it("recovers a queued dynamic wake after a session switch clears in-memory notifications", async () => {

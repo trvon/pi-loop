@@ -59,6 +59,7 @@ export interface DynamicLoopState {
   nextWakeAt?: number;
   awaitingUpdate?: boolean;
   lastUpdatedAt?: number;
+  idleNoProgressStreak?: number;
 }
 
 export type OrchestrationStatus = "active" | "needs_attention" | "completed" | "cancelled";

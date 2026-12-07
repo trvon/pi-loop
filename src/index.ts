@@ -18,6 +18,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerLoopCommand } from "./commands/loop-command.js";
+import { resolveMinIdleCooldownMs } from "./idle-cooldown.js";
 import { sameLoopActivation } from "./loop-activation.js";
 import { resolveDefaultLoopExpiryMs } from "./loop-expiry.js";
 import { atMaxFires } from "./loop-reducer.js";
@@ -71,7 +72,9 @@ export default function (pi: ExtensionAPI) {
 
   const getScopeOptions = () => ({ piLoopEnv, loopScope });
   const defaultLoopExpiryMs = resolveDefaultLoopExpiryMs(process.env.PI_LOOP_EXPIRES_IN);
+  const defaultMinIdleCooldownMs = resolveMinIdleCooldownMs(process.env.PI_LOOP_MIN_IDLE_COOLDOWN);
   const defaultOrchestrationPacing = resolveDefaultPacing(process.env.PI_LOOP_PACING);
+  let substantiveToolUsedSinceWake = false;
 
   let store = new LoopStore(resolveLoopStorePath(getScopeOptions()), defaultLoopExpiryMs);
   const memoryLoopStores = new Map<string, LoopStore>();
@@ -384,6 +387,7 @@ export default function (pi: ExtensionAPI) {
     const stateLoop = fired.workflow && getActiveWorkflowStateLoop(fired.workflow);
     let firedEntry = fired;
     if (fired.trigger.type === "dynamic" && !stateLoop) {
+      substantiveToolUsedSinceWake = false;
       const updatedEntry = store.updateDynamic(fired.id, {
         dynamic: {
           awaitingUpdate: true,
@@ -510,6 +514,9 @@ export default function (pi: ExtensionAPI) {
     emitLoopExpired: (entry, disposition, reason, generation) => {
       emitLoopExpired(entry, disposition, "session_recovery", reason, generation);
     },
+    onSubstantiveToolExecution: () => {
+      substantiveToolUsedSinceWake = true;
+    },
   });
 
   // Registered after the session runtime hooks so the session store is bound
@@ -566,6 +573,12 @@ export default function (pi: ExtensionAPI) {
       onLoopFire(entry);
     },
     cancelOrchestration: (id, action) => orchestrationRuntime!.cancel(id, action),
+    minIdleCooldownMs: defaultMinIdleCooldownMs,
+    consumeSubstantiveToolActivity: () => {
+      const had = substantiveToolUsedSinceWake;
+      substantiveToolUsedSinceWake = false;
+      return had;
+    },
   });
 
   // Orchestration cannot run without a compatible worker provider, so its tools

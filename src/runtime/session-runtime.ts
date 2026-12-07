@@ -12,6 +12,14 @@ export interface SessionSwitchEvent {
 // minute-granular, so 30s gives sub-minute wake latency while idle.
 const HEARTBEAT_MS = 30_000;
 
+const LOOP_BOOKKEEPING_TOOLS = new Set([
+  "LoopCreate",
+  "LoopList",
+  "LoopUpdate",
+  "LoopDelete",
+  "LoopHelp",
+]);
+
 export interface SessionRuntimeOptions {
   pi: ExtensionAPI;
   getLoopScope: () => LoopScope;
@@ -46,6 +54,7 @@ export interface SessionRuntimeOptions {
     reason: LoopExpiryReason,
     generation: number,
   ) => void;
+  onSubstantiveToolExecution?: () => void;
 }
 
 export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): void {
@@ -78,6 +87,7 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     cleanDoneTasks,
     isContextCurrent,
     emitLoopExpired,
+    onSubstantiveToolExecution,
   } = options;
 
   let storeUpgraded = false;
@@ -283,6 +293,10 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
       args?: { command?: string };
       input?: { command?: string };
     };
+
+    if (typed.toolName && !LOOP_BOOKKEEPING_TOOLS.has(typed.toolName)) {
+      onSubstantiveToolExecution?.();
+    }
 
     if (typed.toolName !== "bash" || typed.isError) return;
 
