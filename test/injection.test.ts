@@ -60,6 +60,34 @@ describe("loop:fire custom message delivery", () => {
     expect(sentMessages[0].message.content).toContain("found no changes");
   });
 
+  it("renders journaled state and metrics on scheduled loop fire notifications", async () => {
+    const { pi, sentMessages, emitExtension } = createMockPi();
+    const extension = await import("../src/index.js");
+    extension.default(pi);
+
+    const ctx = createCtx(false);
+    await emitExtension("turn_start", null, ctx);
+
+    pi.events.emit("loop:fire", {
+      loopId: "6",
+      prompt: "check deploy status",
+      trigger: { type: "cron", schedule: "*/5 * * * *" },
+      timestamp: Date.now(),
+      recurring: true,
+      journal: {
+        state: "waiting on canary",
+        metrics: "0 errors / 120 req",
+        updatedAt: Date.now(),
+      },
+    });
+    await flushAsync();
+
+    expect(sentMessages).toHaveLength(1);
+    const content = sentMessages[0].message.content;
+    expect(content).toContain("State: waiting on canary");
+    expect(content).toContain("Metrics: 0 errors / 120 req");
+  });
+
   it("renders dynamic loop progress and LoopUpdate guidance", async () => {
     const { pi, sentMessages, emitExtension } = createMockPi();
     const extension = await import("../src/index.js");

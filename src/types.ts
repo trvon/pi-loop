@@ -374,6 +374,12 @@ export interface WorkflowRunState {
   lastTransition?: WorkflowTransitionRecord;
 }
 
+export interface LoopJournal {
+  state?: string;
+  metrics?: string;
+  updatedAt: number;
+}
+
 export interface LoopEntry {
   id: string;
   prompt: string;
@@ -389,6 +395,7 @@ export interface LoopEntry {
   maxFires?: number;
   fireCount?: number;
   pause?: LoopPauseRecord;
+  journal?: LoopJournal;
   dynamic?: DynamicLoopState;
   workflow?: WorkflowRunState;
   orchestration?: OrchestrationState;

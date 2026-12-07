@@ -13,6 +13,7 @@ export interface ToolDisplayDetails {
   kind: ToolDisplayKind;
   action: string;
   tone: ToolDisplayTone;
+  code?: string;
   summary: string;
   expanded?: string[];
   expandable?: boolean;

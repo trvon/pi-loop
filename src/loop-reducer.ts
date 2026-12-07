@@ -87,6 +87,18 @@ export type LoopReducerEvent =
     };
   }
   | {
+    type: "LOOP_JOURNAL_UPDATED";
+    at: number;
+    source: ReducerSource;
+    entityType?: "loop";
+    entityId?: string;
+    payload: {
+      id: string;
+      state?: string;
+      metrics?: string;
+    };
+  }
+  | {
     type: "LOOP_ORCHESTRATION_MUTATED";
     at: number;
     source: ReducerSource;
@@ -308,6 +320,15 @@ export function reduceLoopState(state: LoopReducerState, event: LoopReducerEvent
       ...(event.payload.dynamic.idleNoProgressStreak !== undefined || loop.dynamic?.idleNoProgressStreak !== undefined
         ? { idleNoProgressStreak: event.payload.dynamic.idleNoProgressStreak ?? loop.dynamic?.idleNoProgressStreak }
         : {}),
+    };
+    loop.updatedAt = event.at;
+  }
+
+  if (event.type === "LOOP_JOURNAL_UPDATED") {
+    loop.journal = {
+      state: event.payload.state ?? loop.journal?.state,
+      metrics: event.payload.metrics ?? loop.journal?.metrics,
+      updatedAt: event.at,
     };
     loop.updatedAt = event.at;
   }

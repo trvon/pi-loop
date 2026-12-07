@@ -31,6 +31,11 @@ interface LoopStoreLike {
     fields: { prompt?: string; dynamic: Partial<NonNullable<LoopEntry["dynamic"]>> },
     expected?: { status: LoopEntry["status"]; iteration: number; updatedAt: number },
   ): LoopEntry | undefined;
+  updateJournal(
+    id: string,
+    fields: { state?: string; metrics?: string },
+    expected?: { status: LoopEntry["status"]; updatedAt: number },
+  ): LoopEntry | undefined;
   stopDynamic(
     id: string,
     status: "completed" | "paused",
@@ -582,6 +587,50 @@ export function registerLoopTools(options: LoopToolsOptions): void {
         const message = `Loop #${params.id} is workflow-owned. Use WorkflowTransition for state changes or LoopDelete to cancel it.`;
         return Promise.resolve(textResult(message, {
           kind: "loop", action: "update", tone: "error", summary: `Loop #${params.id} update rejected`, expanded: [message],
+        }));
+      }
+      if (entry.trigger.type === "cron" || entry.trigger.type === "hybrid") {
+        const rejectScheduled = (message: string) => Promise.resolve(textResult(message, {
+          kind: "loop", action: "update", tone: "error", code: "unsupported_for_scheduled_loop",
+          summary: `Loop #${params.id} update rejected`, expanded: [message],
+        }));
+        if (entry.taskBacklog) {
+          return rejectScheduled(`unsupported_for_scheduled_loop: Loop #${params.id} is a backlog worker; use TaskUpdate for task progress.`);
+        }
+        if (params.status !== "continue" || params.nextInterval !== undefined || params.doneCriteria !== undefined || params.prompt !== undefined) {
+          return rejectScheduled(
+            `unsupported_for_scheduled_loop: Loop #${params.id} is a scheduled loop. Use status="continue" with state/metrics to journal progress, LoopDelete to pause or delete it, or a dynamic (triggerType: "idle") loop for nextInterval/doneCriteria.`,
+          );
+        }
+        if (params.state === undefined && params.metrics === undefined) {
+          return rejectScheduled(
+            `unsupported_for_scheduled_loop: Provide state and/or metrics to journal progress on scheduled loop #${params.id}.`,
+          );
+        }
+        if (Date.now() >= entry.expiresAt) {
+          return rejectScheduled(`Loop #${params.id} has expired; recreate it explicitly if work remains.`);
+        }
+        const journaled = store.updateJournal(params.id, { state: params.state, metrics: params.metrics }, {
+          status: entry.status,
+          updatedAt: entry.updatedAt,
+        });
+        if (!journaled) {
+          return Promise.resolve(textResult(`Loop #${params.id} changed while the update was applied; inspect LoopList and retry.`, {
+            kind: "loop", action: "update", tone: "error", summary: `Loop #${params.id} update rejected`, expanded: [],
+          }));
+        }
+        updateWidget();
+        const summaryLines = [
+          `Scheduled loop #${params.id} journal updated`,
+          ...(journaled.journal?.state ? [`State: ${journaled.journal.state}`] : []),
+          ...(journaled.journal?.metrics ? [`Metrics: ${journaled.journal.metrics}`] : []),
+        ];
+        return Promise.resolve(textResult(summaryLines.join("\n"), {
+          kind: "loop",
+          action: "update",
+          tone: "success",
+          summary: `Loop #${params.id} journaled`,
+          expanded: summaryLines.slice(1),
         }));
       }
       if (entry.trigger.type !== "dynamic" || !entry.dynamic) {

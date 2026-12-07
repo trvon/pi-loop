@@ -283,6 +283,7 @@ export default function (pi: ExtensionAPI) {
       persistent: entry.recurring,
       autoTask: entry.autoTask,
       taskBacklog: entry.taskBacklog,
+      journal: entry.journal,
       dynamic: entry.dynamic,
       workflow: entry.workflow,
       controllerStatus: entry.status,

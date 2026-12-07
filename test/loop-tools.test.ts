@@ -510,8 +510,43 @@ describe("LoopUpdate", () => {
     expect(h.triggerSystem.remove).toHaveBeenCalledWith("1");
   });
 
-  it("rejects non-dynamic loops", async () => {
+  it("journals state and metrics on scheduled cron/hybrid loops without disarming triggers", async () => {
     h.store.create({ type: "cron", schedule: "*/5 * * * *" }, "fixed", { recurring: true });
+    h.triggerSystem.add.mockClear();
+    h.triggerSystem.remove.mockClear();
+
+    const ok = await h.result("LoopUpdate", {
+      id: "2",
+      status: "continue",
+      state: "checked build",
+      metrics: "0 failures",
+    });
+    expect(ok.details).toMatchObject({ tone: "success" });
+    expect(ok.content[0].text).toContain("Scheduled loop #2 journal updated");
+    expect(h.store.get("2")?.journal).toMatchObject({
+      state: "checked build",
+      metrics: "0 failures",
+    });
+    expect(h.triggerSystem.add).not.toHaveBeenCalled();
+    expect(h.triggerSystem.remove).not.toHaveBeenCalled();
+
+    const rejected = await h.result("LoopUpdate", {
+      id: "2",
+      status: "continue",
+      state: "changed",
+      nextInterval: "10m",
+    });
+    expect(rejected.details).toMatchObject({ tone: "error", code: "unsupported_for_scheduled_loop" });
+    expect(rejected.content[0].text).toContain("unsupported_for_scheduled_loop");
+    expect(h.store.get("2")?.journal?.state).toBe("checked build");
+
+    const paused = await h.result("LoopUpdate", { id: "2", status: "paused" });
+    expect(paused.details).toMatchObject({ tone: "error", code: "unsupported_for_scheduled_loop" });
+    expect(h.store.get("2")?.status).toBe("active");
+  });
+
+  it("rejects event-only non-dynamic loops", async () => {
+    h.store.create({ type: "event", source: "tasks:created" }, "evt", { recurring: true });
 
     expect(await h.text("LoopUpdate", { id: "2", status: "continue" })).toBe("Loop #2 is not a dynamic loop");
   });

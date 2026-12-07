@@ -12,7 +12,7 @@ import {
   type ReducerNotification,
   reduceNotificationState,
 } from "../notification-reducer.js";
-import type { DynamicLoopState, LoopEntry, MonitorOutcome, OrchestrationState, Trigger, WorkflowRunState } from "../types.js";
+import type { DynamicLoopState, LoopEntry, LoopJournal, MonitorOutcome, OrchestrationState, Trigger, WorkflowRunState } from "../types.js";
 import { orchestrationProgressLabel, orchestrationStatusLabel, orchestrationWakeHeading, orchestrationWorkStatusLabel } from "../ui/orchestration-presentation.js";
 import { getWorkflowOutcomeAvailability, type WorkflowOutcomeAvailability } from "../workflow-reducer.js";
 import type { LoopExpiredPayload } from "./loop-events.js";
@@ -40,6 +40,7 @@ export interface LoopFireEvent {
   persistent?: boolean;
   autoTask?: boolean;
   taskBacklog?: boolean;
+  journal?: LoopJournal;
   dynamic?: DynamicLoopState;
   workflow?: WorkflowRunState;
   controllerStatus?: LoopEntry["status"];
@@ -296,6 +297,8 @@ export function createNotificationRuntime(options: NotificationRuntimeOptions): 
     return [
       `[pi-loop] Loop #${loopId} fired (${triggerInfo}).${constraint}`,
       prompt,
+      ...(data.journal?.state ? [`State: ${data.journal.state}`] : []),
+      ...(data.journal?.metrics ? [`Metrics: ${data.journal.metrics}`] : []),
       lifecycle,
     ].join("\n");
   }
