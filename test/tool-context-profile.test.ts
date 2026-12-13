@@ -197,8 +197,8 @@ describe("tool-context profile expectations", () => {
     }
     const zero = metadata.cases.find(profile => profile.name === "only-zero")!;
     const normal = metadata.cases.find(profile => profile.name === "only-default")!;
-    expect(zero.requests[0]!.declarations.bytes).toBeLessThan(normal.requests[0]!.declarations.bytes);
-    expect(zero.requests[0]!.observedInlineHeadings).toEqual([]);
+    // Pi 1.10+ keeps the codemode tool declaration constant and lists hidden only-mode tools in instructions.
+    expect(zero.requests[0]!.declarations.bytes).toBeLessThanOrEqual(normal.requests[0]!.declarations.bytes);
     expect(normal.requests[0]!.observedInlineHeadings.length).toBeGreaterThan(0);
     expect(zero.discovery!.content.bytes).toBeGreaterThan(0);
   });

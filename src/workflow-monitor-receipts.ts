@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { withReadOnlySqlite } from "./sqlite-storage-backend.js";
 import type {
   MonitorEntry,
   WorkflowMonitorReceipt,
@@ -214,4 +215,45 @@ export function deleteWorkflowMonitorReceiptsForScope(
     ? db.prepare("DELETE FROM workflow_monitor_receipts WHERE scope_key = ?").run(scopeKey)
     : db.prepare("DELETE FROM workflow_monitor_receipts WHERE scope_key = ? AND workflow_id = ?").run(scopeKey, workflowId);
   return Number(res.changes);
+}
+
+export interface WorkflowMonitorReceiptListFilter {
+  workflowId?: string;
+  workflowCreatedAt?: number;
+}
+
+const RECEIPT_READ_ONLY_OPTIONS = {
+  extraTables: WORKFLOW_MONITOR_RECEIPT_TABLES,
+  extraIndexes: WORKFLOW_MONITOR_RECEIPT_INDEXES,
+} as const;
+
+/**
+ * Supported read-only exact-identity lookup for a workflow monitor terminal
+ * receipt from a SQLite-backed LoopStore path (e.g. from `resolveLoopStorePath`).
+ * Never creates or mutates files, never triggers migrations or imports, and
+ * returns `undefined` when the SQLite file or receipt table does not exist.
+ */
+export function readWorkflowMonitorReceipt(
+  storePath: string,
+  query: WorkflowMonitorReceiptQuery,
+): WorkflowMonitorReceipt | undefined {
+  return withReadOnlySqlite(storePath, RECEIPT_READ_ONLY_OPTIONS, (db, scopeKey, existingTables) => {
+    if (!existingTables.has("workflow_monitor_receipts")) return undefined;
+    return findWorkflowMonitorReceipt(db, scopeKey, query);
+  });
+}
+
+/**
+ * Supported read-only list of workflow monitor terminal receipts for the scope
+ * addressed by `storePath` (newest first). Never creates or mutates files, and
+ * returns `[]` when the SQLite file or receipt table does not exist.
+ */
+export function listWorkflowMonitorReceipts(
+  storePath: string,
+  filter?: WorkflowMonitorReceiptListFilter,
+): WorkflowMonitorReceipt[] {
+  return withReadOnlySqlite(storePath, RECEIPT_READ_ONLY_OPTIONS, (db, scopeKey, existingTables) => {
+    if (!existingTables.has("workflow_monitor_receipts")) return [];
+    return listWorkflowMonitorReceiptsForScope(db, scopeKey, filter);
+  }) ?? [];
 }

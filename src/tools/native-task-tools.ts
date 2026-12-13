@@ -48,11 +48,9 @@ export function registerNativeTaskTools(options: NativeTaskToolsOptions): void {
     renderResult: renderToolResult,
     description: "Create an independently completable task across turns for a flat or manually assigned backlog. Creating tasks does not start autonomous work. Use subject and description only.",
     promptGuidelines: [
-      "Use multiple TaskCreate calls only for independently completable backlog items that can be assigned or completed separately.",
-      "If related items advance one evolving goal through ordered phases, conditional outcomes, rework, or durable handoff, use WorkflowCreate instead—even when the user calls them tasks.",
-      "When the user explicitly asks only to break independent work into tasks, create the backlog directly; do not add loops or autonomous processing unless requested.",
-      "Preserve any shared goal in each TaskCreate description; use short subjects and state the goal state, artifact, done condition, dependencies, and next task or handoff action.",
-      "Use LoopCreate taskBacklog=true only when autonomous backlog processing was explicitly requested.",
+      "Use multiple TaskCreate calls only for independently completable backlog items; for one goal's phases/rework/handoff, use WorkflowCreate instead—even when the user calls them tasks.",
+      "For backlog-only requests, do not add loops or autonomous processing unless requested; use LoopCreate taskBacklog=true only when asked.",
+      "Use short subjects; record goal state, artifact, done condition, dependencies, and next task in description.",
     ],
     parameters: Type.Object({
       subject: Type.String({ description: "Brief actionable title for the task" }),

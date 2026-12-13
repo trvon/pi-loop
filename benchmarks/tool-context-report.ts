@@ -108,7 +108,7 @@ export function captureRequest(context: TranscriptContext, workspace: string, st
       toolResults: jsonSize(results),
       resultCount: results.length,
       tools: tools.map(toolCost),
-      observedInlineHeadings: [...(tools.find(tool => tool.name === "codemode")?.description ?? "").matchAll(/^### `([^`]+)`/gm)].flatMap(match => match[1] === undefined ? [] : [match[1]]),
+      observedInlineHeadings: [...`${tools.find(tool => tool.name === "codemode")?.description ?? ""}\n${instructions}`.matchAll(/^### `([^`]+)`/gm)].flatMap(match => match[1] === undefined ? [] : [match[1]]),
       providerInputTokens: null,
       providerCacheReadTokens: null,
       providerCacheWriteTokens: null,

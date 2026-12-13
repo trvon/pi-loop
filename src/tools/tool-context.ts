@@ -31,7 +31,7 @@ Choose WorkflowCreate for one goal with ordered phases/outcomes/rework/handoff; 
 Read LoopHelp({tool:"Name"}) before unfamiliar mutations; LoopHelp({}) indexes active owned tools. In native code mode use tools.LoopHelp(...). Help never executes or activates work.
 Claim standalone work with TaskClaim; retain claimId for heartbeat/completion. Unowned workflow work requires WorkflowClaim; workflow leases have no bearer token. Never pass claimId to workflow tools.
 Persist unfinished progress in TaskUpdate/LoopUpdate; workflow plans/phases in WorkflowRevise/WorkflowTransition. Continue while actionable; LoopDelete only for cancellation or a satisfied stop condition.
-Polling needs bounded maxFires; observation-only loops need readOnly. Paused terminal workflow outcomes need typed trusted blocker admission; machine evidence never grants user authority.`;
+Polling needs bounded maxFires; observation-only loops need readOnly. For CI/long waits prefer MonitorCreate(workflowId); while a cadenced state is pending, end the turn without calling WorkflowTransition. Paused terminal workflow outcomes need typed trusted blocker admission; machine evidence never grants user authority.`;
 
 const SCHEMA_FIELDS = [
   "items", "additionalItems", "contains", "additionalProperties", "unevaluatedProperties", "unevaluatedItems",
@@ -89,7 +89,7 @@ export function createToolContextRegistration(pi: ExtensionAPI, profile = proces
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     parameters: Type.Object({ tool: Type.Optional(Type.String({ maxLength: 64 })) }),
     async execute(_id, { tool }) {
-      const active = new Set(pi.getActiveTools());
+      const active = new Set(typeof pi.getActiveTools === "function" ? pi.getActiveTools() : contracts.keys());
       if (tool !== undefined) {
         const contract = active.has(tool) ? contracts.get(tool) : undefined;
         if (!contract) return textResult("No active pi-loop-owned contract. Use LoopHelp({}) for the available index.", {

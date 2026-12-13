@@ -1,3 +1,4 @@
+import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import { createNativeSession } from "../benchmarks/native-session.js";
 
@@ -104,7 +105,7 @@ describe("native Pi code-mode conformance", () => {
       for (const tool of loopTools) expect(declared).not.toContain(tool.name);
     } else {
       expect(declared).toEqual(expect.arrayContaining(loopTools.map((tool) => tool.name)));
-      expect(harness.requests[0]?.find((tool) => tool.name === "TaskList")?.description).toContain("Codemode:");
+      expect(harness.requests[0]?.find((tool) => tool.name === "TaskList")?.description).toContain("List all tasks");
     }
     expect(harness.session.getActiveToolNames()).toEqual(active);
     expect(harness.calls).toEqual(["codemode", "TaskList", "TaskList"]);
@@ -135,7 +136,14 @@ describe("native Pi code-mode conformance", () => {
 
   it("retains ownership guidance in inline catalogs and zero-budget discovery without mutations", async () => {
     for (const inlineBudget of [100000, 0]) {
-      const harness = await createHarness({ mode: "only", inlineBudget });
+      const prompts: string[] = [];
+      const harness = await createHarness({
+        mode: "only",
+        inlineBudget,
+        onRequest(context) {
+          prompts.push(getCurrentSystemPrompt(context.messages) ?? "");
+        },
+      });
       const active = harness.session.getActiveToolNames();
       const result = await harness.script(`
         return {
@@ -156,14 +164,10 @@ describe("native Pi code-mode conformance", () => {
       expect(value.tasks).toBe("No tasks.");
       expect(value.monitors).toBe("No monitors.");
       expect(value.loops).toBe("No loops configured. Use LoopCreate to set up a schedule.");
-      const catalog = harness.requests[0]?.find((tool) => tool.name === "codemode")?.description;
-      if (inlineBudget === 0) {
-        expect(catalog).not.toContain("### `WorkflowCreate`");
-        expect(catalog).not.toContain("ordered phases, conditional outcomes, rework, or durable handoff");
-      } else {
-        expect(catalog).toContain("### `WorkflowCreate`");
-        expect(catalog).toContain("ordered phases, conditional outcomes, rework, or durable handoff");
-      }
+      // Pi 1.10+ places only-mode hidden-tool declarations in the system prompt's codemode section.
+      const catalog = `${harness.requests[0]?.find((tool) => tool.name === "codemode")?.description ?? ""}\n${prompts[0] ?? ""}`;
+      expect(catalog).toContain("### `WorkflowCreate`");
+      expect(catalog).toContain("ordered phases, conditional outcomes, rework, or durable handoff");
       expect(harness.session.getActiveToolNames()).toEqual(active);
       expect(harness.calls).toEqual(["codemode", "LoopList", "TaskList", "MonitorList"]);
     }

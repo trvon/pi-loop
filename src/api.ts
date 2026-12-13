@@ -81,4 +81,9 @@ export type {
   WorkflowTransitionRecord,
 } from "./types.js";
 export { diagnoseWorkflowGraph, type WorkflowGraphWarning } from "./workflow-graph.js";
+export {
+  listWorkflowMonitorReceipts,
+  readWorkflowMonitorReceipt,
+  type WorkflowMonitorReceiptListFilter,
+} from "./workflow-monitor-receipts.js";
 export type { WorkflowRevisionInput, WorkflowRevisionResult, WorkflowRevisionSummary } from "./workflow-revision.js";

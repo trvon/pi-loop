@@ -1558,6 +1558,99 @@ describe("Workflow tool runtime fencing", () => {
       triggers.stop();
     }
   });
+
+  it("does not immediately re-wake a cadenced state on a self-transition even when startImmediately is true", async () => {
+    const h = setup();
+    const cadencedSelfLoop = JSON.stringify({
+      version: 1,
+      initialState: "poll_ci",
+      states: {
+        poll_ci: {
+          prompt: "Check CI status.",
+          maxAttempts: 5,
+          loop: { schedule: "*/2 * * * *", maxFires: 10, startImmediately: true },
+          on: { pending: "poll_ci", next: "follow_up", passed: "done" },
+        },
+        follow_up: {
+          prompt: "Check post-merge deploy.",
+          maxAttempts: 3,
+          loop: { schedule: "*/5 * * * *", maxFires: 5, startImmediately: true },
+          on: { passed: "done" },
+        },
+        done: { prompt: "Summarize results.", terminal: "completed" },
+      },
+    });
+
+    const created = await h.text("WorkflowCreate", { goal: "Monitor CI", definition: cadencedSelfLoop });
+    // Control 1: initial entry into a startImmediately cadenced state still wakes immediately.
+    expect(h.onDynamicLoopActivated).toHaveBeenCalledTimes(1);
+    expect(created).toContain("State cadence: */2 * * * *");
+    expect(created).not.toContain('Next: WorkflowTransition({ id: "1", outcome: "pending"');
+
+    h.onDynamicLoopActivated.mockClear();
+    h.triggerSystem.add.mockClear();
+
+    // Defect repro: self-transition on a cadenced state must wait for the cron schedule, not busy-spin.
+    const selfOut = await h.text("WorkflowTransition", { id: "1", outcome: "pending", evidence: "Still running." });
+    expect(selfOut).toContain("advanced: poll_ci → poll_ci");
+    expect(h.triggerSystem.add).toHaveBeenCalledTimes(1);
+    expect(h.onDynamicLoopActivated).not.toHaveBeenCalled();
+    expect(selfOut).toContain("State cadence: */2 * * * *");
+    expect(selfOut).not.toContain('Next: WorkflowTransition({ id: "1", outcome: "pending"');
+
+    // Control 2: transitioning to a DIFFERENT cadenced state with startImmediately still wakes immediately.
+    h.onDynamicLoopActivated.mockClear();
+    const nextOut = await h.text("WorkflowTransition", { id: "1", outcome: "next", evidence: "CI green; watch deploy." });
+    expect(nextOut).toContain("advanced: poll_ci → follow_up");
+    expect(h.onDynamicLoopActivated).toHaveBeenCalledTimes(1);
+  });
+
+  it("guides cadenced unowned-lease states to claim and wait, and suggests forward outcomes over self-loops", () => {
+    const cadencedUnowned = {
+      id: "2",
+      prompt: "Watch CI",
+      trigger: { type: "dynamic" },
+      status: "active",
+      recurring: true,
+      createdAt: 1,
+      updatedAt: 1,
+      expiresAt: 2,
+      workflow: {
+        definition: {
+          version: 1,
+          initialState: "poll_ci",
+          states: {
+            poll_ci: {
+              prompt: "Check CI.",
+              maxAttempts: 5,
+              loop: { schedule: "*/2 * * * *" },
+              task: { subject: "Watch CI", description: "Wait for checks." },
+              on: { pending: "poll_ci", passed: "done" },
+            },
+            done: { prompt: "Done.", terminal: "completed" },
+          },
+        },
+        definitionRevision: 1,
+        revisionHistory: [],
+        currentState: "poll_ci",
+        transitionSeq: 1,
+        stateEnteredAt: 1,
+        attemptsByState: { poll_ci: 1 },
+        stateFireCounts: {},
+        activeExecution: { id: "poll_ci:1", stateId: "poll_ci", subject: "Watch CI", description: "Wait for checks.", status: "pending", createdAt: 1, updatedAt: 1 },
+      },
+    } as any;
+    const cadencedMsg = formatWorkflowSummary(cadencedUnowned, "heading");
+    expect(cadencedMsg).toContain("State cadence: */2 * * * *");
+    expect(cadencedMsg).toContain('WorkflowClaim({ id: "2" }) before acting');
+    expect(cadencedMsg).toContain("end the turn without transitioning while still pending");
+
+    const nonCadenced = structuredClone(cadencedUnowned);
+    delete nonCadenced.workflow.definition.states.poll_ci.loop;
+    delete nonCadenced.workflow.activeExecution;
+    const nonCadencedMsg = formatWorkflowSummary(nonCadenced, "heading");
+    expect(nonCadencedMsg).toContain('Next: WorkflowTransition({ id: "2", outcome: "passed", evidence: "..." })');
+  });
 });
 
 describe("WorkflowTransition verified outcomes", () => {

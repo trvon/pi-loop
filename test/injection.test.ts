@@ -289,6 +289,8 @@ describe("loop:fire custom message delivery", () => {
     expect(content).toContain("leave the workflow active for its next cadence");
     expect(content).toContain("Persist material future-plan changes with WorkflowRevise, then continue when actionable");
     expect(content).toContain("do not stop or terminal-pause solely to report progress");
+    expect(content).toContain("end the turn without calling WorkflowTransition");
+    expect(content).toContain("MonitorCreate with workflowId");
   });
 
   it("does not advertise a self-loop outcome after its target attempt limit is exhausted", async () => {
