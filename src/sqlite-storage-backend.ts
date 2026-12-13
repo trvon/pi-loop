@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
@@ -11,6 +11,8 @@ import {
 
 const BUSY_TIMEOUT_MS = 5_000;
 const BASE_SCHEMA_VERSION = 1;
+const BASE_TABLES = ["scopes", "legacy_imports", "entries"] as const;
+const BASE_INDEXES = ["idx_entries_scope_status"] as const;
 
 const txDbRegistry = new WeakMap<StorageTransactionContext, DatabaseSync>();
 
@@ -45,6 +47,9 @@ export interface SqliteStorageLocation {
  * separate SQLite files (`loops.sqlite` vs `tasks.sqlite`).
  */
 export function resolveSqliteLocation(filePath: string): SqliteStorageLocation {
+  if (filePath === ":memory:" || /^file:/i.test(filePath)) {
+    throw new Error(`Unsupported SQLite store path: ${filePath}`);
+  }
   if (filePath.endsWith(".sqlite") || filePath.endsWith(".db")) {
     return { dbPath: filePath, scopeKey: "default" };
   }
@@ -88,6 +93,36 @@ export function resolveSqliteLocation(filePath: string): SqliteStorageLocation {
   };
 }
 
+function assertNotSymlink(filePath: string): void {
+  try {
+    if (lstatSync(filePath).isSymbolicLink()) {
+      throw new StoreCorruptionError(filePath, new Error(`Refusing to follow symlink store path: ${filePath}`));
+    }
+  } catch (error) {
+    if (error instanceof StoreCorruptionError) throw error;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+}
+
+function tightenFilePermissions(filePath: string): void {
+  if (process.platform === "win32") return;
+  try {
+    chmodSync(filePath, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+}
+
+function ensurePrivateDbFile(dbPath: string): void {
+  assertNotSymlink(dbPath);
+  if (process.platform === "win32") return;
+  const fd = openSync(dbPath, "a", 0o600);
+  closeSync(fd);
+  tightenFilePermissions(dbPath);
+}
+
 function isCorruptionError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const msg = error.message.toLowerCase();
@@ -96,6 +131,7 @@ function isCorruptionError(error: unknown): boolean {
     msg.includes("not a database")
     || msg.includes("malformed")
     || msg.includes("corrupt")
+    || msg.includes("no such table")
     || code === "SQLITE_CORRUPT"
     || code === "SQLITE_NOTADB"
   );
@@ -117,9 +153,54 @@ function extractUpdatedAt(entry: unknown, fallback: number): number {
   return fallback;
 }
 
+interface SqliteMasterRow {
+  type: string;
+  name: string;
+  sql: string | null;
+}
+
+/**
+ * Inspect `sqlite_master` to reject triggers, views, virtual tables, and
+ * unexpected schema objects (defending against pre-planted malicious DBs in
+ * untrusted repositories). Returns the set of existing allowlisted table names.
+ */
+function inspectSchemaObjects(
+  db: DatabaseSync,
+  dbPath: string,
+  allowedTables: ReadonlySet<string>,
+  allowedIndexes: ReadonlySet<string>,
+): Set<string> {
+  const rows = db.prepare("SELECT type, name, sql FROM sqlite_master").all() as unknown as SqliteMasterRow[];
+  const existingTables = new Set<string>();
+  for (const row of rows) {
+    if (row.type === "table") {
+      if (row.name.startsWith("sqlite_")) continue;
+      if (!allowedTables.has(row.name)) {
+        throw new StoreCorruptionError(dbPath, new Error(`Unexpected SQLite table: ${row.name}`));
+      }
+      if (row.sql && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(row.sql)) {
+        throw new StoreCorruptionError(dbPath, new Error(`Virtual SQLite table not permitted: ${row.name}`));
+      }
+      existingTables.add(row.name);
+      continue;
+    }
+    if (row.type === "index") {
+      if (row.name.startsWith("sqlite_")) continue;
+      if (!allowedIndexes.has(row.name)) {
+        throw new StoreCorruptionError(dbPath, new Error(`Unexpected SQLite index: ${row.name}`));
+      }
+      continue;
+    }
+    throw new StoreCorruptionError(dbPath, new Error(`Disallowed SQLite schema object (${row.type}): ${row.name}`));
+  }
+  return existingTables;
+}
+
 export interface SqliteStorageOptions<TEntry, TData> {
   codec: SqliteStorageCodec<TEntry, TData>;
   onInitSchema?: (db: DatabaseSync) => void;
+  extraTables?: readonly string[];
+  extraIndexes?: readonly string[];
   onDeleteScope?: (db: DatabaseSync, scopeKey: string) => void;
 }
 
@@ -150,45 +231,76 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     this.codec = options.codec;
     this.onDeleteScope = options.onDeleteScope;
 
+    const allowedTables = new Set<string>([...BASE_TABLES, ...(options.extraTables ?? [])]);
+    const allowedIndexes = new Set<string>([...BASE_INDEXES, ...(options.extraIndexes ?? [])]);
+    const requiredTables = [...allowedTables];
+
     let db: DatabaseSync | undefined;
     try {
-      db = new DatabaseSync(this.path);
+      ensurePrivateDbFile(this.path);
+      db = new DatabaseSync(this.path, { defensive: true });
       db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
+      // Disable trusted_schema before any schema or integrity query so untrusted
+      // repo databases cannot execute triggers/views/SQL functions on open.
+      db.exec("PRAGMA trusted_schema = OFF;");
       const check = db.prepare("PRAGMA quick_check(1);").get() as { quick_check?: string } | undefined;
       if (check?.quick_check !== "ok") {
         throw new StoreCorruptionError(this.path, new Error(`SQLite quick_check failed: ${check?.quick_check ?? "unknown"}`));
       }
+      const existingTables = inspectSchemaObjects(db, this.path, allowedTables, allowedIndexes);
+      const missingRequired = requiredTables.some((table) => !existingTables.has(table));
+
       const versionRow = db.prepare("PRAGMA user_version;").get() as { user_version?: number } | undefined;
       const targetVersion = options.onInitSchema ? BASE_SCHEMA_VERSION + 1 : BASE_SCHEMA_VERSION;
       db.exec("PRAGMA synchronous = FULL;");
       db.exec("PRAGMA foreign_keys = ON;");
-      if (Number(versionRow?.user_version ?? 0) < targetVersion) {
+
+      const journalRow = db.prepare("PRAGMA journal_mode;").get() as { journal_mode?: string } | undefined;
+      if (journalRow?.journal_mode?.toLowerCase() !== "wal") {
         db.exec("PRAGMA journal_mode = WAL;");
-        db.exec(`
-          CREATE TABLE IF NOT EXISTS scopes (
-            scope_key TEXT PRIMARY KEY,
-            next_id INTEGER NOT NULL,
-            imported_from TEXT,
-            updated_at INTEGER NOT NULL
-          );
-          CREATE TABLE IF NOT EXISTS legacy_imports (
-            scope_key TEXT PRIMARY KEY,
-            source_path TEXT NOT NULL,
-            imported_at INTEGER NOT NULL
-          );
-          CREATE TABLE IF NOT EXISTS entries (
-            scope_key TEXT NOT NULL,
-            id TEXT NOT NULL,
-            status TEXT,
-            payload TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (scope_key, id)
-          );
-          CREATE INDEX IF NOT EXISTS idx_entries_scope_status
-            ON entries (scope_key, status);
-        `);
-        options.onInitSchema?.(db);
-        db.exec(`PRAGMA user_version = ${targetVersion};`);
+      }
+      tightenFilePermissions(`${this.path}-wal`);
+      tightenFilePermissions(`${this.path}-shm`);
+
+      if (missingRequired || Number(versionRow?.user_version ?? 0) < targetVersion) {
+        db.exec("BEGIN IMMEDIATE;");
+        try {
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS scopes (
+              scope_key TEXT PRIMARY KEY,
+              next_id INTEGER NOT NULL,
+              imported_from TEXT,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS legacy_imports (
+              scope_key TEXT PRIMARY KEY,
+              source_path TEXT NOT NULL,
+              imported_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS entries (
+              scope_key TEXT NOT NULL,
+              id TEXT NOT NULL,
+              status TEXT,
+              payload TEXT NOT NULL,
+              updated_at INTEGER NOT NULL,
+              PRIMARY KEY (scope_key, id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_entries_scope_status
+              ON entries (scope_key, status);
+          `);
+          options.onInitSchema?.(db);
+          db.exec(`PRAGMA user_version = ${targetVersion};`);
+          db.exec("COMMIT;");
+        } catch (error) {
+          try { db.exec("ROLLBACK;"); } catch { /* ignore */ }
+          throw error;
+        }
+        const postInitTables = inspectSchemaObjects(db, this.path, allowedTables, allowedIndexes);
+        for (const required of requiredTables) {
+          if (!postInitTables.has(required)) {
+            throw new StoreCorruptionError(this.path, new Error(`Missing required SQLite table: ${required}`));
+          }
+        }
       }
     } catch (error) {
       if (db) {
@@ -222,6 +334,7 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
   }
 
   private parseLegacyJsonFile(jsonPath: string): StorageSnapshot<TEntry> {
+    assertNotSymlink(jsonPath);
     const raw = readFileSync(jsonPath, "utf-8");
     try {
       const data: TData = JSON.parse(raw);
@@ -349,24 +462,30 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
       | undefined;
     if (!scopeRow) return { nextId: 1, entries: new Map() };
 
-    const entryRows = this.stmt("SELECT payload FROM entries WHERE scope_key = ?").all(this.scopeKey) as Array<{
+    const nextId = Number(scopeRow.next_id);
+    if (!Number.isSafeInteger(nextId) || nextId < 1) {
+      throw new StoreCorruptionError(this.path, new Error(`Invalid persisted next_id: ${String(scopeRow.next_id)}`));
+    }
+
+    const entryRows = this.stmt("SELECT id, payload FROM entries WHERE scope_key = ?").all(this.scopeKey) as Array<{
+      id: string;
       payload: string;
     }>;
     const parsedEntries = new Map<string, TEntry>();
     try {
       const normalize = this.codec.normalizeEntry;
-      if (normalize) {
-        for (const row of entryRows) {
-          const entry = normalize(JSON.parse(row.payload) as TEntry);
-          parsedEntries.set(entry.id, entry);
-        }
-        return { nextId: Number(scopeRow.next_id), entries: parsedEntries };
-      }
       for (const row of entryRows) {
-        const entry = JSON.parse(row.payload) as TEntry;
+        const parsed = JSON.parse(row.payload) as TEntry;
+        if (!parsed || typeof parsed !== "object" || parsed.id !== row.id) {
+          throw new Error(`Persisted entry id mismatch for row ${row.id}`);
+        }
+        const entry = normalize ? normalize(parsed) : parsed;
         parsedEntries.set(entry.id, entry);
       }
-      const serialized = this.codec.serialize(Number(scopeRow.next_id), parsedEntries);
+      if (normalize) {
+        return { nextId, entries: parsedEntries };
+      }
+      const serialized = this.codec.serialize(nextId, parsedEntries);
       return this.codec.deserialize(serialized);
     } catch (error) {
       throw new StoreCorruptionError(this.path, error);

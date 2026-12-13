@@ -15,6 +15,10 @@ import {
   insertWorkflowMonitorReceipt,
   isWorkflowMonitorTerminalStatus,
   listWorkflowMonitorReceiptsForScope,
+  sanitizeWorkflowMonitorSignal,
+  sanitizeWorkflowMonitorStopReason,
+  WORKFLOW_MONITOR_RECEIPT_INDEXES,
+  WORKFLOW_MONITOR_RECEIPT_TABLES,
 } from "./workflow-monitor-receipts.js";
 import { atWorkflowStateFireLimit, isTerminalWorkflowRun, transitionWorkflowRun, validateWorkflowAdmissionRecord, type WorkflowTransitionFailure, type WorkflowTransitionInput } from "./workflow-reducer.js";
 import { validatePersistedWorkflowRevision, type WorkflowRevisionInput, type WorkflowRevisionSummary } from "./workflow-revision.js";
@@ -216,6 +220,8 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
         }),
         normalizeEntry: normalizeLoopEntry,
         onInitSqliteSchema: initWorkflowMonitorReceiptSchema,
+        sqliteExtraTables: WORKFLOW_MONITOR_RECEIPT_TABLES,
+        sqliteExtraIndexes: WORKFLOW_MONITOR_RECEIPT_INDEXES,
         onDeleteSqliteScope: (db, scopeKey) => {
           deleteWorkflowMonitorReceiptsForScope(db, scopeKey);
         },
@@ -832,6 +838,8 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
           const exitCode = observation.exitCode !== undefined && Number.isSafeInteger(observation.exitCode)
             ? observation.exitCode
             : undefined;
+          const signal = sanitizeWorkflowMonitorSignal(observation.signal);
+          const stopReason = sanitizeWorkflowMonitorStopReason(observation.stopReason);
           insertWorkflowMonitorReceipt(db, {
             scopeKey: tx.scopeKey,
             workflowId: entry.id,
@@ -843,8 +851,8 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
             attachedAt: wait.attachedAt,
             status: observation.status,
             ...(exitCode !== undefined ? { exitCode } : {}),
-            ...(observation.signal !== undefined ? { signal: observation.signal } : {}),
-            ...(observation.stopReason !== undefined ? { stopReason: observation.stopReason } : {}),
+            ...(signal !== undefined ? { signal } : {}),
+            ...(stopReason !== undefined ? { stopReason } : {}),
             observedAt,
           });
         }

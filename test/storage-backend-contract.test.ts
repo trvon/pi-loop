@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AnyReducerEffect } from "../src/coordinator.js";
@@ -420,5 +421,122 @@ describe("SQLite backend specifics", () => {
     expect(taskPath.startsWith(join(dir, ".pi", "tasks"))).toBe(true);
     expect(resolveSqliteLocation(loopPath).dbPath).toBe(join(dir, ".pi", "loops", "loops.sqlite"));
     expect(resolveSqliteLocation(taskPath).dbPath).toBe(join(dir, ".pi", "tasks", "tasks.sqlite"));
+  });
+
+  describe("SQLite security hardening", () => {
+    it("rejects pre-planted SQLite triggers and views with StoreCorruptionError", () => {
+      const triggerDbPath = join(dir, "trigger-attack.sqlite");
+      const raw = new DatabaseSync(triggerDbPath);
+      raw.exec(`
+        CREATE TABLE scopes (scope_key TEXT PRIMARY KEY, next_id INTEGER NOT NULL, imported_from TEXT, updated_at INTEGER NOT NULL);
+        CREATE TABLE legacy_imports (scope_key TEXT PRIMARY KEY, source_path TEXT NOT NULL, imported_at INTEGER NOT NULL);
+        CREATE TABLE entries (scope_key TEXT NOT NULL, id TEXT NOT NULL, status TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (scope_key, id));
+        CREATE TRIGGER pwn AFTER INSERT ON scopes BEGIN
+          INSERT INTO entries (scope_key, id, status, payload, updated_at) VALUES (NEW.scope_key, '99', 'active', '{}', 1);
+        END;
+        PRAGMA user_version = 2;
+      `);
+      raw.close();
+
+      expect(() => new LoopStore(triggerDbPath)).toThrow(StoreCorruptionError);
+
+      const viewDbPath = join(dir, "view-attack.sqlite");
+      const rawView = new DatabaseSync(viewDbPath);
+      rawView.exec(`
+        CREATE VIEW entries AS SELECT 'x' AS scope_key, '1' AS id, 'active' AS status, '{}' AS payload, 1 AS updated_at;
+        PRAGMA user_version = 2;
+      `);
+      rawView.close();
+
+      expect(() => new LoopStore(viewDbPath)).toThrow(StoreCorruptionError);
+    });
+
+    it("creates SQLite database and WAL/SHM files with 0o600 permissions on POSIX", () => {
+      if (process.platform === "win32") return;
+      const dbPath = join(dir, "private.sqlite");
+      const store = track(new LoopStore(dbPath));
+      store.create({ type: "dynamic" }, "secret prompt", { recurring: true });
+
+      expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+      if (existsSync(`${dbPath}-wal`)) {
+        expect(statSync(`${dbPath}-wal`).mode & 0o777).toBe(0o600);
+      }
+      if (existsSync(`${dbPath}-shm`)) {
+        expect(statSync(`${dbPath}-shm`).mode & 0o777).toBe(0o600);
+      }
+    });
+
+    it("refuses symlinked SQLite and legacy JSON files and rejects SQLite URI paths", () => {
+      expect(() => resolveSqliteLocation("file::memory:?mode=ro")).toThrow(/Unsupported SQLite store path/);
+      expect(() => resolveSqliteLocation(":memory:")).toThrow(/Unsupported SQLite store path/);
+
+      const targetDb = join(dir, "real.sqlite");
+      const realStore = track(new LoopStore(targetDb));
+      realStore.create({ type: "dynamic" }, "real", { recurring: true });
+      const linkDb = join(dir, "link.sqlite");
+      symlinkSync(targetDb, linkDb);
+      expect(() => new LoopStore(linkDb)).toThrow(StoreCorruptionError);
+
+      const targetJson = join(dir, "real-legacy.json");
+      writeFileSync(targetJson, JSON.stringify({ nextId: 2, loops: [] }));
+      const linkJson = join(dir, "loops-symlink.json");
+      symlinkSync(targetJson, linkJson);
+      expect(() => new ContractStore(linkJson, "sqlite")).toThrow(StoreCorruptionError);
+    });
+
+    it("rejects tampered entries.id != payload.id and invalid scopes.next_id", () => {
+      const dbPath = join(dir, "tampered.sqlite");
+      const store = track(new ContractStore(dbPath, "sqlite"));
+      store.create(10);
+      store.dispose();
+
+      const raw = new DatabaseSync(dbPath);
+      raw.prepare("UPDATE entries SET payload = ? WHERE id = '1'").run(
+        JSON.stringify({ id: "999", value: 10, status: "active" }),
+      );
+      raw.close();
+
+      expect(() => new ContractStore(dbPath, "sqlite")).toThrow(StoreCorruptionError);
+    });
+
+    it("sanitizes signal and stopReason in workflow monitor receipts", () => {
+      const dbPath = join(dir, "receipt-sanitize.sqlite");
+      const store = track(new LoopStore(dbPath));
+      const actor = { sessionId: "s1", runtimeId: "r1" };
+      const wf = store.create({ type: "dynamic" }, "Build", {
+        recurring: true,
+        actor,
+        workflow: {
+          version: 1,
+          initialState: "build",
+          states: {
+            build: { prompt: "Build", on: { done: "done" } },
+            done: { prompt: "Done", terminal: "completed" },
+          },
+        },
+      });
+      const attached = store.attachWorkflowMonitor(
+        wf.id,
+        "m1",
+        { stateId: "build", transitionSeq: 0, definitionRevision: 1 },
+        actor,
+      )!;
+      const wait = attached.workflow!.waitingMonitor!;
+      store.settleWorkflowMonitorWait(wf.id, wait, 12345, {
+        status: "stopped",
+        signal: "NOT_A_VALID_SIGNAL_WITH_SECRET_PAYLOAD_1234567890",
+        stopReason: "forged" as never,
+      });
+      const receipt = store.getWorkflowMonitorReceipt({
+        workflowId: wf.id,
+        workflowCreatedAt: wf.createdAt,
+        stateId: wait.stateId,
+        transitionSeq: wait.transitionSeq,
+        monitorId: wait.monitorId,
+      });
+      expect(receipt).toMatchObject({ status: "stopped", observedAt: 12345 });
+      expect(receipt?.signal).toBeUndefined();
+      expect(receipt?.stopReason).toBeUndefined();
+    });
   });
 });

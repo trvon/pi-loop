@@ -7,11 +7,25 @@ import type {
 } from "./types.js";
 
 export const MAX_WORKFLOW_MONITOR_RECEIPTS_PER_SCOPE = 256;
+export const WORKFLOW_MONITOR_RECEIPT_TABLES = ["workflow_monitor_receipts"] as const;
+export const WORKFLOW_MONITOR_RECEIPT_INDEXES = ["idx_workflow_monitor_receipts_lookup"] as const;
 
 const TERMINAL_STATUSES = new Set<WorkflowMonitorTerminalStatus>(["completed", "stopped", "error"]);
+const STOP_REASONS = new Set<NonNullable<MonitorEntry["stopReason"]>>(["manual", "timeout"]);
+const SIGNAL_PATTERN = /^SIG[A-Z0-9_]{1,28}$/;
 
 export function isWorkflowMonitorTerminalStatus(status: unknown): status is WorkflowMonitorTerminalStatus {
   return typeof status === "string" && TERMINAL_STATUSES.has(status as WorkflowMonitorTerminalStatus);
+}
+
+export function sanitizeWorkflowMonitorStopReason(stopReason: unknown): MonitorEntry["stopReason"] | undefined {
+  return typeof stopReason === "string" && STOP_REASONS.has(stopReason as NonNullable<MonitorEntry["stopReason"]>)
+    ? (stopReason as MonitorEntry["stopReason"])
+    : undefined;
+}
+
+export function sanitizeWorkflowMonitorSignal(signal: unknown): string | undefined {
+  return typeof signal === "string" && SIGNAL_PATTERN.test(signal) ? signal : undefined;
 }
 
 export function initWorkflowMonitorReceiptSchema(db: DatabaseSync): void {
@@ -25,10 +39,10 @@ export function initWorkflowMonitorReceiptSchema(db: DatabaseSync): void {
       execution_id TEXT,
       monitor_id TEXT NOT NULL,
       attached_at INTEGER NOT NULL,
-      status TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('completed', 'stopped', 'error')),
       exit_code INTEGER,
-      signal TEXT,
-      stop_reason TEXT,
+      signal TEXT CHECK (signal IS NULL OR length(signal) <= 32),
+      stop_reason TEXT CHECK (stop_reason IS NULL OR stop_reason IN ('manual', 'timeout')),
       observed_at INTEGER NOT NULL,
       PRIMARY KEY (scope_key, workflow_id, workflow_created_at, state_id, transition_seq, monitor_id, attached_at)
     );
@@ -93,6 +107,14 @@ interface ReceiptRow {
 }
 
 function rowToReceipt(row: ReceiptRow): WorkflowMonitorReceipt {
+  if (!isWorkflowMonitorTerminalStatus(row.status)) {
+    throw new Error(`Malformed workflow monitor receipt status: ${row.status}`);
+  }
+  const stopReason = row.stop_reason !== null ? sanitizeWorkflowMonitorStopReason(row.stop_reason) : undefined;
+  if (row.stop_reason !== null && !stopReason) {
+    throw new Error(`Malformed workflow monitor receipt stopReason: ${row.stop_reason}`);
+  }
+  const signal = row.signal !== null ? sanitizeWorkflowMonitorSignal(row.signal) : undefined;
   return {
     scopeKey: row.scope_key,
     workflowId: row.workflow_id,
@@ -102,10 +124,10 @@ function rowToReceipt(row: ReceiptRow): WorkflowMonitorReceipt {
     ...(row.execution_id !== null ? { executionId: row.execution_id } : {}),
     monitorId: row.monitor_id,
     attachedAt: Number(row.attached_at),
-    status: row.status as WorkflowMonitorTerminalStatus,
+    status: row.status,
     ...(row.exit_code !== null ? { exitCode: Number(row.exit_code) } : {}),
-    ...(row.signal !== null ? { signal: row.signal } : {}),
-    ...(row.stop_reason !== null ? { stopReason: row.stop_reason as MonitorEntry["stopReason"] } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+    ...(stopReason !== undefined ? { stopReason } : {}),
     observedAt: Number(row.observed_at),
   };
 }
