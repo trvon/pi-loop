@@ -11,6 +11,14 @@ pi-loop adds loops to Pi: prompts that wake the agent again on a schedule, on an
 pi install npm:@trevonistrevon/pi-loop
 ```
 
+To test the opt-in SQLite storage backend (including atomic workflow monitor terminal receipts), launch Pi with:
+
+```bash
+PI_LOOP_STORAGE=sqlite pi
+```
+
+JSON remains the default when `PI_LOOP_STORAGE` is unset. Existing `.json` stores import one-way on first open without deleting the originals. See [docs/REFERENCE.md](./docs/REFERENCE.md#opt-in-sqlite-storage) for details.
+
 pi-loop runs only while Pi is active. Persisted controller intent is not an always-on worker. Ordinary pending wakes and monitor handles/output are memory-only. See the [runtime continuity matrix](./docs/RUNTIME_CONTINUITY.md) before relying on restart or unattended operation.
 
 ## Quick start

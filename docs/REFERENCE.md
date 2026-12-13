@@ -51,6 +51,20 @@ Project scope shares durable state but does not yet elect one scheduler owner ac
 
 Subagent orchestration rejects memory, project, disabled, and custom-path stores. It supports only default file-backed session scope. See [runtime continuity](./RUNTIME_CONTINUITY.md) for the retention/delivery matrix and safe recovery.
 
+## Opt-in SQLite storage
+
+```bash
+PI_LOOP_STORAGE=sqlite pi
+```
+
+JSON remains the default backend when `PI_LOOP_STORAGE` is unset. Setting `PI_LOOP_STORAGE=sqlite` switches file-backed `LoopStore` and native `TaskStore` persistence to `node:sqlite` (`DatabaseSync`, WAL mode, `PRAGMA synchronous = FULL`, `PRAGMA busy_timeout = 5000`, `0o600` POSIX file mode). Memory scope remains fileless.
+
+- **Separate databases:** `LoopStore` writes to `<dir>/loops.sqlite` and native `TaskStore` writes to `<dir>/tasks.sqlite`, keyed by `scope_key` (`session:<id>`, `project`, or `default`). They never share a database or transaction.
+- **One-way JSON import:** On first open of a scope with an existing `.json` (or `.json.prev`) file, SQLite imports it once inside `BEGIN IMMEDIATE` and records the import in `legacy_imports`. The original `.json` file is left untouched. Unsetting `PI_LOOP_STORAGE` returns to JSON, but changes written while on SQLite do not sync back to `.json`.
+- **Untrusted-directory hardening:** Opens with `defensive: true`, `PRAGMA trusted_schema = OFF`, `PRAGMA quick_check(1)`, symlink/URI rejection, and a strict `sqlite_master` table/index allowlist (triggers, views, and virtual tables fail closed with `StoreCorruptionError`).
+- **Workflow monitor terminal receipts:** On SQLite, settling a workflow-attached monitor wait writes one bounded, immutable receipt (`workflow_monitor_receipts`, capped at 256/scope) in the same transaction that clears `waitingMonitor`. Receipts record only workflow/state/execution/monitor identity and terminal outcome (`status`, `exitCode`, `signal`, `stopReason`, `observedAt`) — never commands, output, or credentials. Lookups (`getWorkflowMonitorReceipt`) require exact identity and are strictly read-only. Receipts are removed on workflow deletion, terminal completion, stale-event expiry, `deleteFileIfEmpty()`, or explicit `clearWorkflowMonitorReceipts()`.
+- **Node runtime note:** `node:sqlite` emits an `ExperimentalWarning` on Node 22/24; pi-loop does not patch `process.emitWarning`.
+
 ## Compact context
 
 ```bash
