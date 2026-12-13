@@ -111,7 +111,12 @@ export abstract class ReducerBackedStore<
             deserialize: config.deserialize,
           });
     this.filePath = this.backend.path;
-    this.load();
+    try {
+      this.load();
+    } catch (error) {
+      this.backend.close();
+      throw error;
+    }
   }
 
   get storageKind(): StorageKind {
