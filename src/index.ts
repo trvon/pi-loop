@@ -474,12 +474,15 @@ export default function (pi: ExtensionAPI) {
     getSessionGeneration: () => sessionGeneration,
     advanceSessionGeneration: () => ++sessionGeneration,
     recreateSessionStore: (sessionId: string) => {
+      const previous = store;
+      const isCachedMemory = Array.from(memoryLoopStores.values()).includes(previous);
       const path = resolveLoopStorePath(getScopeOptions(), sessionId);
       if (path) store = new LoopStore(path, defaultLoopExpiryMs);
       else {
         store = memoryLoopStores.get(sessionId) ?? new LoopStore(undefined, defaultLoopExpiryMs);
         memoryLoopStores.set(sessionId, store);
       }
+      if (previous !== store && !isCachedMemory) previous.dispose();
       widget.setStore(store);
       scheduler = createScheduler(store);
       triggerSystem = new TriggerSystem(pi, scheduler, store, (entry, origin) => onLoopFire(entry, undefined, origin));
@@ -515,6 +518,9 @@ export default function (pi: ExtensionAPI) {
       return orchestrationRuntime!.shutdown();
     },
     shutdownMonitors: () => monitorManager.shutdown(),
+    closeStore: () => {
+      if (!Array.from(memoryLoopStores.values()).includes(store)) store.dispose();
+    },
     hasPendingTasks,
     cleanDoneTasks,
     isContextCurrent: isCurrentExtensionContext,

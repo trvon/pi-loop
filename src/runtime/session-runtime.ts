@@ -45,6 +45,7 @@ export interface SessionRuntimeOptions {
   pumpOrchestrations: () => Promise<void>;
   shutdownOrchestrations: () => Promise<void>;
   shutdownMonitors: () => Promise<void>;
+  closeStore?: () => void;
   hasPendingTasks: () => Promise<number>;
   cleanDoneTasks: () => Promise<void>;
   isContextCurrent: () => boolean;
@@ -85,6 +86,7 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     pumpOrchestrations,
     shutdownOrchestrations,
     shutdownMonitors,
+    closeStore,
     hasPendingTasks,
     cleanDoneTasks,
     isContextCurrent,
@@ -259,6 +261,7 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
     onSessionReset?.();
     notificationRuntime.clear("session_shutdown");
     await Promise.all([shutdownMonitors(), shutdownOrchestrations()]);
+    closeStore?.();
     setSessionId(undefined);
     storeUpgraded = false;
     persistedShown = false;

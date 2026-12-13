@@ -184,6 +184,9 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
 
   pi.on("session_shutdown", () => {
     clearTimeout(fallbackTimer);
+    for (const store of nativeTaskStores.values()) store.dispose();
+    nativeTaskStores.clear();
+    nativeTaskStore = undefined;
   });
 
   function summary(): TaskProviderSummary {
