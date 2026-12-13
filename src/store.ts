@@ -214,6 +214,7 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
           nextId: data.nextId,
           entries: new Map(data.loops.map((entry) => [entry.id, normalizeLoopEntry(entry)])),
         }),
+        normalizeEntry: normalizeLoopEntry,
         onInitSqliteSchema: initWorkflowMonitorReceiptSchema,
         onDeleteSqliteScope: (db, scopeKey) => {
           deleteWorkflowMonitorReceiptsForScope(db, scopeKey);

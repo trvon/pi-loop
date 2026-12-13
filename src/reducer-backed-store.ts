@@ -33,6 +33,8 @@ export interface ReducerBackedStoreConfig<TEntry extends { id: string }, TState,
   fromReducerState: (state: TState) => { nextId: number; entries: Map<string, TEntry> };
   serialize: (nextId: number, entries: Map<string, TEntry>) => TData;
   deserialize: (data: TData) => { nextId: number; entries: Map<string, TEntry> };
+  /** Optional per-entry normalizer so SQLite reads avoid a serialize/deserialize round-trip. */
+  normalizeEntry?: (entry: TEntry) => TEntry;
   /** Optional factory to override the default backend selection. */
   createBackend?: (filePath: string) => StorageBackend<TEntry>;
   /** Optional explicit file storage mode override (`json` or `sqlite`). */
@@ -93,6 +95,7 @@ export abstract class ReducerBackedStore<
             codec: {
               serialize: config.serialize,
               deserialize: config.deserialize,
+              normalizeEntry: config.normalizeEntry,
             },
             onInitSchema: config.onInitSqliteSchema,
             onDeleteScope: config.onDeleteSqliteScope,

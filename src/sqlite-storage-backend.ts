@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
   type StorageBackend,
   type StorageSnapshot,
@@ -10,6 +10,7 @@ import {
 } from "./storage-backend.js";
 
 const BUSY_TIMEOUT_MS = 5_000;
+const BASE_SCHEMA_VERSION = 1;
 
 const txDbRegistry = new WeakMap<StorageTransactionContext, DatabaseSync>();
 
@@ -24,6 +25,12 @@ export function getSqliteTransactionDb(tx: StorageTransactionContext): DatabaseS
 export interface SqliteStorageCodec<TEntry, TData> {
   serialize: (nextId: number, entries: Map<string, TEntry>) => TData;
   deserialize: (data: TData) => StorageSnapshot<TEntry>;
+  /**
+   * Optional per-entry normalizer/validator. When provided, SQLite reads
+   * normalize each row directly instead of running a full serialize/deserialize
+   * round-trip.
+   */
+  normalizeEntry?: (entry: TEntry) => TEntry;
 }
 
 export interface SqliteStorageLocation {
@@ -125,6 +132,11 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
   private readonly db: DatabaseSync;
   private readonly codec: SqliteStorageCodec<TEntry, TData>;
   private readonly onDeleteScope?: (db: DatabaseSync, scopeKey: string) => void;
+
+  // Lazily cached prepared statements eliminate per-operation SQL compilation
+  // without paying constructor cost for statements a connection never runs.
+  private readonly statements = new Map<string, StatementSync>();
+
   private lastDataVersion: number | undefined;
   private hasLoaded = false;
   private closed = false;
@@ -142,37 +154,42 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     try {
       db = new DatabaseSync(this.path);
       db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
-      const check = db.prepare("PRAGMA quick_check;").get() as { quick_check?: string } | undefined;
+      const check = db.prepare("PRAGMA quick_check(1);").get() as { quick_check?: string } | undefined;
       if (check?.quick_check !== "ok") {
         throw new StoreCorruptionError(this.path, new Error(`SQLite quick_check failed: ${check?.quick_check ?? "unknown"}`));
       }
-      db.exec("PRAGMA journal_mode = WAL;");
+      const versionRow = db.prepare("PRAGMA user_version;").get() as { user_version?: number } | undefined;
+      const targetVersion = options.onInitSchema ? BASE_SCHEMA_VERSION + 1 : BASE_SCHEMA_VERSION;
       db.exec("PRAGMA synchronous = FULL;");
       db.exec("PRAGMA foreign_keys = ON;");
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS scopes (
-          scope_key TEXT PRIMARY KEY,
-          next_id INTEGER NOT NULL,
-          imported_from TEXT,
-          updated_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS legacy_imports (
-          scope_key TEXT PRIMARY KEY,
-          source_path TEXT NOT NULL,
-          imported_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS entries (
-          scope_key TEXT NOT NULL,
-          id TEXT NOT NULL,
-          status TEXT,
-          payload TEXT NOT NULL,
-          updated_at INTEGER NOT NULL,
-          PRIMARY KEY (scope_key, id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_entries_scope_status
-          ON entries (scope_key, status);
-      `);
-      options.onInitSchema?.(db);
+      if (Number(versionRow?.user_version ?? 0) < targetVersion) {
+        db.exec("PRAGMA journal_mode = WAL;");
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS scopes (
+            scope_key TEXT PRIMARY KEY,
+            next_id INTEGER NOT NULL,
+            imported_from TEXT,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS legacy_imports (
+            scope_key TEXT PRIMARY KEY,
+            source_path TEXT NOT NULL,
+            imported_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS entries (
+            scope_key TEXT NOT NULL,
+            id TEXT NOT NULL,
+            status TEXT,
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (scope_key, id)
+          );
+          CREATE INDEX IF NOT EXISTS idx_entries_scope_status
+            ON entries (scope_key, status);
+        `);
+        options.onInitSchema?.(db);
+        db.exec(`PRAGMA user_version = ${targetVersion};`);
+      }
     } catch (error) {
       if (db) {
         try { db.close(); } catch { /* ignore close error during failed open */ }
@@ -190,8 +207,17 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     }
   }
 
+  private stmt(sql: string): StatementSync {
+    let cached = this.statements.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      this.statements.set(sql, cached);
+    }
+    return cached;
+  }
+
   private readDataVersion(): number {
-    const row = this.db.prepare("PRAGMA data_version;").get() as { data_version?: number } | undefined;
+    const row = this.stmt("PRAGMA data_version;").get() as { data_version?: number } | undefined;
     return Number(row?.data_version ?? 0);
   }
 
@@ -225,9 +251,13 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     }
   }
 
-  private writeScopeUnlocked(snapshot: StorageSnapshot<TEntry>, importedFrom?: string): void {
+  private writeScopeUnlocked(
+    snapshot: StorageSnapshot<TEntry>,
+    prevEntries?: Map<string, TEntry>,
+    importedFrom?: string,
+  ): void {
     const now = Date.now();
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO scopes (scope_key, next_id, imported_from, updated_at)
       VALUES (?, ?, ?, ?)
       ON CONFLICT(scope_key) DO UPDATE SET
@@ -236,27 +266,53 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
         updated_at = excluded.updated_at
     `).run(this.scopeKey, snapshot.nextId, importedFrom ?? null, now);
 
-    this.db.prepare("DELETE FROM entries WHERE scope_key = ?").run(this.scopeKey);
-    const insertEntry = this.db.prepare(`
+    const upsertEntry = this.stmt(`
       INSERT INTO entries (scope_key, id, status, payload, updated_at)
       VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(scope_key, id) DO UPDATE SET
+        status = excluded.status,
+        payload = excluded.payload,
+        updated_at = excluded.updated_at
     `);
+
+    if (!prevEntries) {
+      this.stmt("DELETE FROM entries WHERE scope_key = ?").run(this.scopeKey);
+      for (const [id, entry] of snapshot.entries.entries()) {
+        upsertEntry.run(
+          this.scopeKey,
+          id,
+          extractStatus(entry),
+          JSON.stringify(entry),
+          extractUpdatedAt(entry, now),
+        );
+      }
+      return;
+    }
+
+    // Diff-only row writes: reducers replace modified entries immutably, so
+    // reference equality identifies unchanged rows without serializing them.
+    const deleteEntry = this.stmt("DELETE FROM entries WHERE scope_key = ? AND id = ?");
+    for (const id of prevEntries.keys()) {
+      if (!snapshot.entries.has(id)) {
+        deleteEntry.run(this.scopeKey, id);
+      }
+    }
     for (const [id, entry] of snapshot.entries.entries()) {
-      insertEntry.run(
-        this.scopeKey,
-        id,
-        extractStatus(entry),
-        JSON.stringify(entry),
-        extractUpdatedAt(entry, now),
-      );
+      if (prevEntries.get(id) !== entry) {
+        upsertEntry.run(
+          this.scopeKey,
+          id,
+          extractStatus(entry),
+          JSON.stringify(entry),
+          extractUpdatedAt(entry, now),
+        );
+      }
     }
   }
 
   private hasCompletedLegacyImport(): boolean {
-    const imported = this.db.prepare("SELECT 1 FROM legacy_imports WHERE scope_key = ?").get(this.scopeKey);
-    if (imported) return true;
-    const scope = this.db.prepare("SELECT 1 FROM scopes WHERE scope_key = ?").get(this.scopeKey);
-    return Boolean(scope);
+    if (this.stmt("SELECT 1 FROM legacy_imports WHERE scope_key = ?").get(this.scopeKey)) return true;
+    return Boolean(this.stmt("SELECT 1 FROM scopes WHERE scope_key = ?").get(this.scopeKey));
   }
 
   private importLegacyJsonIfNeeded(inTransaction: boolean): void {
@@ -266,8 +322,8 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     const runImport = () => {
       if (this.hasCompletedLegacyImport() || !this.legacyJsonPath || !existsSync(this.legacyJsonPath)) return;
       const snapshot = this.loadLegacyJsonSnapshot(this.legacyJsonPath);
-      this.writeScopeUnlocked(snapshot, this.legacyJsonPath);
-      this.db.prepare(`
+      this.writeScopeUnlocked(snapshot, undefined, this.legacyJsonPath);
+      this.stmt(`
         INSERT OR IGNORE INTO legacy_imports (scope_key, source_path, imported_at)
         VALUES (?, ?, ?)
       `).run(this.scopeKey, this.legacyJsonPath, Date.now());
@@ -288,22 +344,28 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
   }
 
   private readScopeUnlocked(): StorageSnapshot<TEntry> {
-    const scopeRow = this.db.prepare("SELECT next_id FROM scopes WHERE scope_key = ?").get(this.scopeKey) as
+    const scopeRow = this.stmt("SELECT next_id FROM scopes WHERE scope_key = ?").get(this.scopeKey) as
       | { next_id: number }
       | undefined;
     if (!scopeRow) return { nextId: 1, entries: new Map() };
 
-    const entryRows = this.db.prepare("SELECT payload FROM entries WHERE scope_key = ?").all(this.scopeKey) as Array<{
+    const entryRows = this.stmt("SELECT payload FROM entries WHERE scope_key = ?").all(this.scopeKey) as Array<{
       payload: string;
     }>;
     const parsedEntries = new Map<string, TEntry>();
     try {
+      const normalize = this.codec.normalizeEntry;
+      if (normalize) {
+        for (const row of entryRows) {
+          const entry = normalize(JSON.parse(row.payload) as TEntry);
+          parsedEntries.set(entry.id, entry);
+        }
+        return { nextId: Number(scopeRow.next_id), entries: parsedEntries };
+      }
       for (const row of entryRows) {
         const entry = JSON.parse(row.payload) as TEntry;
         parsedEntries.set(entry.id, entry);
       }
-      // Run through the store's codec deserialize so domain normalizers and
-      // structural validators apply identically on SQLite reads.
       const serialized = this.codec.serialize(Number(scopeRow.next_id), parsedEntries);
       return this.codec.deserialize(serialized);
     } catch (error) {
@@ -350,9 +412,10 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     try {
       this.importLegacyJsonIfNeeded(true);
       const loaded = this.readScopeUnlocked();
+      const prevEntries = new Map(loaded.entries);
       const outcome = fn(loaded, tx);
       if (outcome.save && outcome.next) {
-        this.writeScopeUnlocked(outcome.next);
+        this.writeScopeUnlocked(outcome.next, prevEntries);
         this.db.exec("COMMIT;");
         this.lastDataVersion = this.readDataVersion();
         this.hasLoaded = true;
@@ -402,9 +465,7 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     this.ensureOpen();
     this.db.exec("BEGIN IMMEDIATE;");
     try {
-      const countRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM entries WHERE scope_key = ?").get(this.scopeKey) as {
-        cnt: number;
-      };
+      const countRow = this.stmt("SELECT COUNT(*) AS cnt FROM entries WHERE scope_key = ?").get(this.scopeKey) as { cnt: number };
       if (Number(countRow.cnt) > 0) {
         this.db.exec("ROLLBACK;");
         return false;
@@ -412,13 +473,13 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
       // Record legacy import marker before removing scopes so an untouched
       // legacy JSON file can never resurrect deleted entries on reopen.
       if (this.legacyJsonPath) {
-        this.db.prepare(`
+        this.stmt(`
           INSERT OR IGNORE INTO legacy_imports (scope_key, source_path, imported_at)
           VALUES (?, ?, ?)
         `).run(this.scopeKey, this.legacyJsonPath, Date.now());
       }
       this.onDeleteScope?.(this.db, this.scopeKey);
-      const changes = this.db.prepare("DELETE FROM scopes WHERE scope_key = ?").run(this.scopeKey);
+      const changes = this.stmt("DELETE FROM scopes WHERE scope_key = ?").run(this.scopeKey);
       this.db.exec("COMMIT;");
       this.lastDataVersion = this.readDataVersion();
       this.hasLoaded = true;
@@ -433,6 +494,7 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.statements.clear();
     try {
       this.db.close();
     } catch { /* ignore double-close */ }
