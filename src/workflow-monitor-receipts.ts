@@ -137,7 +137,8 @@ export function findWorkflowMonitorReceipt(
   scopeKey: string,
   query: WorkflowMonitorReceiptQuery,
 ): WorkflowMonitorReceipt | undefined {
-  const rows = db.prepare(`
+  if (!Number.isSafeInteger(query.attachedAt)) return undefined;
+  const row = db.prepare(`
     SELECT scope_key, workflow_id, workflow_created_at, state_id, transition_seq,
            execution_id, monitor_id, attached_at, status, exit_code, signal, stop_reason, observed_at
     FROM workflow_monitor_receipts
@@ -147,27 +148,25 @@ export function findWorkflowMonitorReceipt(
       AND state_id = ?
       AND transition_seq = ?
       AND monitor_id = ?
-      AND (? IS NULL OR attached_at = ?)
-    ORDER BY observed_at DESC, rowid DESC
-  `).all(
+      AND attached_at = ?
+      AND (
+        (? IS NULL AND execution_id IS NULL)
+        OR execution_id = ?
+      )
+    LIMIT 1
+  `).get(
     scopeKey,
     query.workflowId,
     query.workflowCreatedAt,
     query.stateId,
     query.transitionSeq,
     query.monitorId,
-    query.attachedAt ?? null,
-    query.attachedAt ?? null,
-  ) as unknown as ReceiptRow[];
+    query.attachedAt,
+    query.executionId ?? null,
+    query.executionId ?? null,
+  ) as ReceiptRow | undefined;
 
-  for (const row of rows) {
-    const receipt = rowToReceipt(row);
-    if (query.executionId !== undefined && receipt.executionId !== query.executionId) {
-      continue;
-    }
-    return receipt;
-  }
-  return undefined;
+  return row ? rowToReceipt(row) : undefined;
 }
 
 export function listWorkflowMonitorReceiptsForScope(

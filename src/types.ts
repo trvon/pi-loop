@@ -239,7 +239,7 @@ export interface WorkflowMonitorReceiptQuery {
   stateId: string;
   transitionSeq: number;
   monitorId: string;
-  attachedAt?: number;
+  attachedAt: number;
   executionId?: string;
 }
 

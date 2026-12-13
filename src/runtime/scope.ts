@@ -10,7 +10,13 @@ export interface ScopeOptions {
 }
 
 function sanitizeSessionId(sessionId: string): string {
-  return sessionId.replace(/[/\\]/g, "_").replace(/\.\./g, "_");
+  // Preserve ordinary filename-safe IDs verbatim; encode anything with path
+  // separators, traversal sequences, or our own prefix injectively so distinct
+  // session IDs can never collide onto the same backing scope or file.
+  if (/^[A-Za-z0-9._-]+$/.test(sessionId) && !sessionId.includes("..") && !sessionId.startsWith("b64-")) {
+    return sessionId;
+  }
+  return `b64-${Buffer.from(sessionId, "utf8").toString("base64url")}`;
 }
 
 export function resolveLoopStorePath(options: ScopeOptions, sessionId?: string): string | undefined {

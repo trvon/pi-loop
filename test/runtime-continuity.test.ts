@@ -369,13 +369,15 @@ describe("runtime continuity expectations and invariants", () => {
           expect(reopened.get(workflow.id)?.workflow?.currentState).toBe("build");
           expect(reopened.get(workflow.id)?.workflow?.transitionSeq).toBe(0);
 
-          // Wrong identity returns undefined (unknown), never a mismatched receipt.
+          // Wrong or omitted identity fields return undefined (unknown), never a wildcard match.
           expect(reopened.getWorkflowMonitorReceipt({
             workflowId: workflow.id,
             workflowCreatedAt: workflow.createdAt + 1,
             stateId: wait.stateId,
             transitionSeq: wait.transitionSeq,
+            executionId: "build:0",
             monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt,
           })).toBeUndefined();
           expect(reopened.getWorkflowMonitorReceipt({
             workflowId: workflow.id,
@@ -384,6 +386,24 @@ describe("runtime continuity expectations and invariants", () => {
             transitionSeq: wait.transitionSeq,
             executionId: "build:99",
             monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt,
+          })).toBeUndefined();
+          expect(reopened.getWorkflowMonitorReceipt({
+            workflowId: workflow.id,
+            workflowCreatedAt: workflow.createdAt,
+            stateId: wait.stateId,
+            transitionSeq: wait.transitionSeq,
+            monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt,
+          })).toBeUndefined();
+          expect(reopened.getWorkflowMonitorReceipt({
+            workflowId: workflow.id,
+            workflowCreatedAt: workflow.createdAt,
+            stateId: wait.stateId,
+            transitionSeq: wait.transitionSeq,
+            executionId: "build:0",
+            monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt + 1,
           })).toBeUndefined();
         } finally {
           await freshManager.shutdown();
@@ -432,6 +452,7 @@ describe("runtime continuity expectations and invariants", () => {
           workflowCreatedAt: workflow.createdAt,
           stateId: wait.stateId,
           transitionSeq: wait.transitionSeq,
+          executionId: "build:0",
           monitorId: monitor.id,
           attachedAt: wait.attachedAt,
         })).toMatchObject({ status: "completed", exitCode: 0 });

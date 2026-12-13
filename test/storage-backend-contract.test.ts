@@ -407,6 +407,7 @@ describe("SQLite backend specifics", () => {
       stateId: wait.stateId,
       transitionSeq: wait.transitionSeq,
       monitorId: wait.monitorId,
+      attachedAt: wait.attachedAt,
     });
     expect(receipt).toMatchObject({ status: "completed", observedAt: 12345 });
     expect(receipt?.exitCode).toBeUndefined();
@@ -414,13 +415,19 @@ describe("SQLite backend specifics", () => {
     expect(store.listWorkflowMonitorReceipts()).toEqual([]);
   });
 
-  it("sanitizes path traversal characters in sessionId for loop and task store paths", () => {
+  it("sanitizes path traversal characters injectively in sessionId for loop and task store paths", () => {
     const loopPath = resolveLoopStorePath({ loopScope: "session", cwd: dir }, "../../escape/sess")!;
     const taskPath = resolveTaskStorePath({ loopScope: "session", cwd: dir }, "../../escape/sess")!;
     expect(loopPath.startsWith(join(dir, ".pi", "loops"))).toBe(true);
     expect(taskPath.startsWith(join(dir, ".pi", "tasks"))).toBe(true);
     expect(resolveSqliteLocation(loopPath).dbPath).toBe(join(dir, ".pi", "loops", "loops.sqlite"));
     expect(resolveSqliteLocation(taskPath).dbPath).toBe(join(dir, ".pi", "tasks", "tasks.sqlite"));
+
+    // Distinct session IDs with separators vs underscores must never collide.
+    const slashPath = resolveLoopStorePath({ loopScope: "session", cwd: dir }, "a/b")!;
+    const underscorePath = resolveLoopStorePath({ loopScope: "session", cwd: dir }, "a_b")!;
+    expect(slashPath).not.toBe(underscorePath);
+    expect(resolveSqliteLocation(slashPath).scopeKey).not.toBe(resolveSqliteLocation(underscorePath).scopeKey);
   });
 
   describe("SQLite security hardening", () => {
@@ -533,6 +540,7 @@ describe("SQLite backend specifics", () => {
         stateId: wait.stateId,
         transitionSeq: wait.transitionSeq,
         monitorId: wait.monitorId,
+        attachedAt: wait.attachedAt,
       });
       expect(receipt).toMatchObject({ status: "stopped", observedAt: 12345 });
       expect(receipt?.signal).toBeUndefined();

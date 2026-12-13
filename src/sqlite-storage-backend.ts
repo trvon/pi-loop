@@ -535,12 +535,17 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
       const outcome = fn(loaded, tx);
       if (outcome.save && outcome.next) {
         this.writeScopeUnlocked(outcome.next, prevEntries);
+        // Capture data_version while holding the write lock: our own COMMIT
+        // does not advance our data_version, whereas any peer commit after
+        // COMMIT will advance it so the next read reloads reliably.
+        const versionBeforeCommit = this.readDataVersion();
         this.db.exec("COMMIT;");
-        this.lastDataVersion = this.readDataVersion();
+        this.lastDataVersion = versionBeforeCommit;
         this.hasLoaded = true;
       } else {
+        const versionBeforeRollback = this.readDataVersion();
         this.db.exec("ROLLBACK;");
-        this.lastDataVersion = this.readDataVersion();
+        this.lastDataVersion = versionBeforeRollback;
         this.hasLoaded = true;
       }
       return outcome.result;
@@ -599,8 +604,9 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
       }
       this.onDeleteScope?.(this.db, this.scopeKey);
       const changes = this.stmt("DELETE FROM scopes WHERE scope_key = ?").run(this.scopeKey);
+      const versionBeforeCommit = this.readDataVersion();
       this.db.exec("COMMIT;");
-      this.lastDataVersion = this.readDataVersion();
+      this.lastDataVersion = versionBeforeCommit;
       this.hasLoaded = true;
       return Number(changes.changes) > 0;
     } catch (error) {

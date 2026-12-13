@@ -55,7 +55,18 @@ describe("file-backed workflow restart sequence properties", () => {
       let runtime = 0;
       let actor: WorkflowRuntimeActor = { sessionId: "same-session", runtimeId: "runtime-0" };
       let previous = actor;
-      let store = new LoopStore(path);
+      const openStores: Array<{ dispose(): void }> = [];
+      const openLoop = () => {
+        const instance = new LoopStore(path);
+        openStores.push(instance);
+        return instance;
+      };
+      const openTasks = () => {
+        const instance = new TaskStore(join(dir, "tasks.json"));
+        openStores.push(instance);
+        return instance;
+      };
+      let store = openLoop();
       let state = "left";
       let sequence = 0;
       let revision = 1;
@@ -76,23 +87,30 @@ describe("file-backed workflow restart sequence properties", () => {
         lease = undefined;
       };
       const assertModel = () => {
-        const entry = new LoopStore(path).get("1")!;
-        expect(entry.status).toBe(paused ? "paused" : "active");
-        const run = entry.workflow!;
-        expect(run.currentState).toBe(state);
-        expect(run.transitionSeq).toBe(sequence);
-        expect(run.definitionRevision).toBe(revision);
-        expect(run.attemptsByState).toEqual(attempts);
-        expect(run.activeExecution?.id).toBe(executionId);
-        expect(run.activeExecution?.status).toBe("active");
-        if (lease) {
-          expect(run.activeExecution?.lease).toEqual({
-            ownerSessionId: lease.actor.sessionId, ownerRuntimeId: lease.actor.runtimeId,
-            acquiredAt: lease.acquiredAt, heartbeatAt: lease.heartbeatAt, expiresAt: lease.expiresAt, attempt: lease.attempt,
-          });
-        } else expect(run.activeExecution?.lease).toBeUndefined();
-        expect((run.executionHistory ?? []).every((record) => record.status !== "active" && !record.lease)).toBe(true);
-        expect(new TaskStore(join(dir, "tasks.json")).list()).toEqual([]);
+        const loopCheck = openLoop();
+        const taskCheck = openTasks();
+        try {
+          const entry = loopCheck.get("1")!;
+          expect(entry.status).toBe(paused ? "paused" : "active");
+          const run = entry.workflow!;
+          expect(run.currentState).toBe(state);
+          expect(run.transitionSeq).toBe(sequence);
+          expect(run.definitionRevision).toBe(revision);
+          expect(run.attemptsByState).toEqual(attempts);
+          expect(run.activeExecution?.id).toBe(executionId);
+          expect(run.activeExecution?.status).toBe("active");
+          if (lease) {
+            expect(run.activeExecution?.lease).toEqual({
+              ownerSessionId: lease.actor.sessionId, ownerRuntimeId: lease.actor.runtimeId,
+              acquiredAt: lease.acquiredAt, heartbeatAt: lease.heartbeatAt, expiresAt: lease.expiresAt, attempt: lease.attempt,
+            });
+          } else expect(run.activeExecution?.lease).toBeUndefined();
+          expect((run.executionHistory ?? []).every((record) => record.status !== "active" && !record.lease)).toBe(true);
+          expect(taskCheck.list()).toEqual([]);
+        } finally {
+          loopCheck.dispose();
+          taskCheck.dispose();
+        }
       };
       try {
         store.create({ type: "dynamic" }, "Recover only eligible work", { workflow: definition, actor, recurring: true, maxFires: 256 });
@@ -102,12 +120,15 @@ describe("file-backed workflow restart sequence properties", () => {
           const caller = op.previous ? previous : actor;
           const before = bytes(path);
           switch (op.action) {
-            case "restart":
+            case "restart": {
               previous = actor;
               actor = { sessionId: op.foreignSession ? `session-${++runtime}` : "same-session", runtimeId: `runtime-${++runtime}` };
-              store = new LoopStore(path);
+              const previousStore = store;
+              store = openLoop();
               expect(bytes(path)).toEqual(before);
+              previousStore.dispose();
               break;
+            }
             case "claim": {
               const allowed = !lease || lease.expiresAt <= now || sameActor(lease.actor, caller);
               const result = store.claimWorkflowExecution("1", caller, op.seconds);
@@ -172,19 +193,20 @@ describe("file-backed workflow restart sequence properties", () => {
         if (paused) expect(store.resume("1")).toBeDefined();
         if (lease) now = Math.max(now, lease.expiresAt);
         const recovering = { sessionId: "same-session", runtimeId: `recovery-${runtime}` };
-        store = new LoopStore(path);
+        store.dispose();
+        store = openLoop();
         const persisted = structuredClone(store.get("1")!.workflow!);
         expect(store.claimWorkflowExecution("1", recovering, 60).claimed).toBe(true);
-        const claimed = new LoopStore(path).get("1")!.workflow!;
+        const claimed = openLoop().get("1")!.workflow!;
         expect(claimed.activeExecution?.id).toBe(persisted.activeExecution?.id);
         expect(claimed.attemptsByState).toEqual(persisted.attemptsByState);
         expect(claimed.transitionSeq).toBe(persisted.transitionSeq);
         expect(store.transitionWorkflow("1", { outcome: "finish", actor: recovering, evidence: "Inspected prior effects." }, identity())).toMatchObject({ applied: true, terminal: "completed" });
-        expect(new LoopStore(path).get("1")).toBeUndefined();
+        expect(openLoop().get("1")).toBeUndefined();
         completed++;
         if (completed % 100 === 0) console.log(JSON.stringify({ progress: { campaign: "workflow-restart", current: completed, total: options.numRuns } }));
       } finally {
-        store.dispose();
+        for (const open of openStores.splice(0)) open.dispose();
         clock.mockRestore();
         rmSync(dir, { recursive: true, force: true });
       }

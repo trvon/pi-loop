@@ -99,7 +99,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
         notifyReady();
       }
     },
-    getNativeTaskStore: () => nativeTaskStore ? getOrCreateNativeTaskStore() : undefined,
+    getNativeTaskStore: () => (nativeToolsRegistered || nativeTaskStore) ? getOrCreateNativeTaskStore() : undefined,
     onNativeTaskCreated: updateWidget,
     onNativeTasksPruned: async (taskStore) => {
       updateWidget();
@@ -206,7 +206,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
   });
 
   function summary(): TaskProviderSummary {
-    if (tasksAvailable || !nativeTaskStore) return { count: 0 };
+    if (tasksAvailable || (!nativeToolsRegistered && !nativeTaskStore)) return { count: 0 };
     const taskStore = getOrCreateNativeTaskStore();
     if (!taskStore) return { count: 0 };
     let count = 0;
@@ -230,7 +230,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
   }
 
   function listNativeTasks(): readonly TaskEntry[] {
-    if (tasksAvailable || !nativeTaskStore) return [];
+    if (tasksAvailable || (!nativeToolsRegistered && !nativeTaskStore)) return [];
     return getOrCreateNativeTaskStore()?.list() ?? [];
   }
 
