@@ -152,13 +152,12 @@ function workflowDefaultMaxFires(definition: WorkflowDefinition): number {
   return hasCadence ? Math.max(1, automaticFires + (hasUnboundedCadence ? 30 : 0)) : 30;
 }
 
-function stateLoopStartsImmediately(entry: LoopEntry): boolean {
-  return Boolean(entry.workflow && getActiveWorkflowStateLoop(entry.workflow)?.startImmediately);
-}
-
-/** Ordinary phases wake immediately; cadenced states only when startImmediately is set. */
-function stateShouldWakeImmediately(entry: LoopEntry): boolean {
-  return !entry.workflow || !getActiveWorkflowStateLoop(entry.workflow) || stateLoopStartsImmediately(entry);
+/** Ordinary phases wake immediately; cadenced states only on initial/cross-state entry with startImmediately. */
+function stateShouldWakeImmediately(entry: LoopEntry, isSelfTransition = false): boolean {
+  if (!entry.workflow) return true;
+  const loop = getActiveWorkflowStateLoop(entry.workflow);
+  if (!loop) return true;
+  return Boolean(loop.startImmediately) && !isSelfTransition;
 }
 
 function workflowWakeDescription(entry: LoopEntry): string {
@@ -218,10 +217,18 @@ export function formatWorkflowSummary(entry: LoopEntry, heading: string, failure
     return `${message}\nRoute gap: all declared outcomes are unavailable. If actionable work remains, use WorkflowRevise with the displayed revision/state/sequence (${cas}) to add a bounded recovery route, then continue through its transition and claim. Do not fabricate an outcome or stop merely to report the gap.`;
   }
   const outcomes = availability.available.join(", ");
-  if (execution && (!execution.lease || execution.lease.expiresAt <= now)) {
-    return `${message}\nChoose outcome: ${outcomes}\nNext: WorkflowClaim({ id: "${entry.id}" }), then complete the work and call WorkflowTransition({ id: "${entry.id}", outcome: "${availability.available[0]}", evidence: "..." })`;
+  if (state?.loop) {
+    message += `\nState cadence: ${state.loop.schedule}`;
+    if (execution && (!execution.lease || execution.lease.expiresAt <= now)) {
+      return `${message}\nChoose outcome: ${outcomes}\nNext: WorkflowClaim({ id: "${entry.id}" }) before acting; end the turn without transitioning while still pending (or attach MonitorCreate with workflowId), and call WorkflowTransition only when an outcome is met.`;
+    }
+    return `${message}\nChoose outcome: ${outcomes}\nNext: end the turn without transitioning while still pending (or attach MonitorCreate with workflowId); call WorkflowTransition only when an outcome is met.`;
   }
-  return `${message}\nChoose outcome: ${outcomes}\nNext: WorkflowTransition({ id: "${entry.id}", outcome: "${availability.available[0]}", evidence: "..." })`;
+  const suggestedOutcome = availability.available.find((outcome) => state?.on?.[outcome] !== workflow.currentState) ?? availability.available[0];
+  if (execution && (!execution.lease || execution.lease.expiresAt <= now)) {
+    return `${message}\nChoose outcome: ${outcomes}\nNext: WorkflowClaim({ id: "${entry.id}" }), then complete the work and call WorkflowTransition({ id: "${entry.id}", outcome: "${suggestedOutcome}", evidence: "..." })`;
+  }
+  return `${message}\nChoose outcome: ${outcomes}\nNext: WorkflowTransition({ id: "${entry.id}", outcome: "${suggestedOutcome}", evidence: "..." })`;
 }
 
 export function registerWorkflowTools(options: WorkflowToolsOptions): void {
@@ -248,6 +255,7 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
       "Use WorkflowCreate instead of TaskCreate when one goal has ordered phases, conditional outcomes, rework, or durable handoff—even if the user calls the phases tasks.",
       "Embed task work; every self-loop needs maxAttempts. Workflow work never uses TaskClaim/TaskUpdate.",
       "Persist in the correct owner: TaskUpdate for unfinished standalone tasks, LoopUpdate for dynamic loops, and WorkflowRevise or WorkflowTransition for workflow plan changes or completed phases.",
+      "Prefer MonitorCreate(workflowId) over cron polling for CI/waits; on cadenced states, omit pending self-loops and end the turn while pending.",
     ],
     parameters: Type.Object({
       goal: Type.String({ description: "Overall workflow goal" }),
@@ -461,6 +469,7 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
     promptGuidelines: [
       "WorkflowTransition uses id, outcome, and optional evidence; paused terminal outcomes require a typed claim; claimId is invalid.",
       "Machine evidence cannot grant user authority. If no outcome fits, use WorkflowRevise; never fabricate an outcome or terminal pause.",
+      "On cadenced states, end the turn without transitioning while still pending.",
     ],
     parameters: Type.Object({
       id: Type.String({ description: "Workflow loop ID" }),
@@ -584,7 +593,8 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
       }
       if (entry.status === "active") {
         triggers.add(entry);
-        if (stateShouldWakeImmediately(entry)) onDynamicLoopActivated?.(entry);
+        const isSelfTransition = entry.workflow?.lastTransition?.from === entry.workflow?.currentState;
+        if (stateShouldWakeImmediately(entry, isSelfTransition)) onDynamicLoopActivated?.(entry);
       }
       const current = store.get(entry.id) ?? entry;
       if (current.status !== "active") triggers.remove(current.id);

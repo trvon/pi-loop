@@ -31,7 +31,7 @@ Choose WorkflowCreate for one goal with ordered phases/outcomes/rework/handoff; 
 Read LoopHelp({tool:"Name"}) before unfamiliar mutations; LoopHelp({}) indexes active owned tools. In native code mode use tools.LoopHelp(...). Help never executes or activates work.
 Claim standalone work with TaskClaim; retain claimId for heartbeat/completion. Unowned workflow work requires WorkflowClaim; workflow leases have no bearer token. Never pass claimId to workflow tools.
 Persist unfinished progress in TaskUpdate/LoopUpdate; workflow plans/phases in WorkflowRevise/WorkflowTransition. Continue while actionable; LoopDelete only for cancellation or a satisfied stop condition.
-Polling needs bounded maxFires; observation-only loops need readOnly. Paused terminal workflow outcomes need typed trusted blocker admission; machine evidence never grants user authority.`;
+Polling needs bounded maxFires; observation-only loops need readOnly. For CI/long waits prefer MonitorCreate(workflowId); while a cadenced state is pending, end the turn without calling WorkflowTransition. Paused terminal workflow outcomes need typed trusted blocker admission; machine evidence never grants user authority.`;
 
 const SCHEMA_FIELDS = [
   "items", "additionalItems", "contains", "additionalProperties", "unevaluatedProperties", "unevaluatedItems",

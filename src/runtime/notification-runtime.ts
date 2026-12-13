@@ -247,7 +247,7 @@ export function createNotificationRuntime(options: NotificationRuntimeOptions): 
           `Workflow lifecycle: Loop #${loopId} runs this state on its configured cadence until an acceptance condition is met.`,
           "A no-change cadence iteration below the fire cap is not a blocker: leave the workflow active for its next cadence.",
           "Persist material future-plan changes with WorkflowRevise, then continue when actionable; do not stop or terminal-pause solely to report progress.",
-          "Do not call WorkflowTransition merely because this iteration finished; call it only with an available declared outcome and supporting evidence.",
+          "If the condition is still pending, end the turn without calling WorkflowTransition (or attach MonitorCreate with workflowId to wake on exit); call WorkflowTransition only with a state-changing declared outcome and evidence.",
         );
       } else if (outcomes.length === 0) {
         lines.push(

@@ -238,7 +238,7 @@ describe("embedded workflow execution integration", () => {
     }
   });
 
-  it("budgets immediate cadence activation for every bounded retry", async () => {
+  it("budgets immediate cadence activation and waits for the cron schedule on a cadenced self-transition", async () => {
     vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     const h = await setup();
     try {
@@ -264,15 +264,16 @@ describe("embedded workflow execution integration", () => {
         id: "1", outcome: "retry", evidence: "Another bounded poll is required.",
       });
       expect(retried.content[0].text).toContain("poll → poll");
+      // A cadenced self-transition arms the cron trigger instead of busy-spinning immediately.
       expect(new LoopStore(h.loopPath).get("1")).toMatchObject({
         status: "active",
-        fireCount: 2,
+        fireCount: 1,
         workflow: { currentState: "poll", attemptsByState: { poll: 2 } },
       });
       await h.emitExtension("agent_end", null, h.ctx);
       await vi.advanceTimersByTimeAsync(90_000);
       expect(new LoopStore(h.loopPath).get("1")).toMatchObject({
-        fireCount: 3,
+        fireCount: 2,
         workflow: { stateFireCounts: { poll: 1 } },
       });
     } finally {
