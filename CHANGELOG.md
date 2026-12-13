@@ -6,6 +6,19 @@
 
 * **tasks:** register the native task tools at `session_start` instead of six seconds after startup. A prompt sent inside that window used to go out with the pre-registration tool set, and the next request carried four more tools plus their prompt guidelines, so the request prefix changed once per session and every provider-side prompt cache missed (a full ~22k-token re-prefill on llama-server). The timer stays as a backstop and an external `pi-tasks` that answered the startup ping still wins.
 
+## [0.8.6](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.5...pi-loop-v0.8.6) (2026-12-13)
+
+
+### Features
+
+* **sqlite:** export read-only receipt lookup API and bound open scale ([352c367](https://github.com/trvon/pi-loop/commit/352c3679b01b0cc10f0a83f4a5f4f8162bf2f250))
+
+
+### Bug Fixes
+
+* **sqlite:** address Copilot review on scope cleanup, WAL sidecars, and read-only quick_check ([cb398f2](https://github.com/trvon/pi-loop/commit/cb398f2abf93b95e555970fcff93cb82f00e1d30))
+* **workflow:** stop cadenced self-loop busy-spins and tighten cadence/monitor guidance ([2405c8b](https://github.com/trvon/pi-loop/commit/2405c8b88978012c3b5a462100b5abd26d23e2cb))
+
 ## [0.8.5](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.4...pi-loop-v0.8.5) (2026-12-13)
 
 
