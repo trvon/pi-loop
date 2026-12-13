@@ -1,0 +1,331 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import fc from "fast-check";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { AnyReducerEffect } from "../src/coordinator.js";
+import { ReducerBackedStore, StoreCorruptionError } from "../src/reducer-backed-store.js";
+import { resolveSqliteLocation } from "../src/sqlite-storage-backend.js";
+import type { FileStorageMode } from "../src/storage-backend.js";
+import { LoopStore } from "../src/store.js";
+import { TaskStore } from "../src/task-store.js";
+
+interface Item {
+  id: string;
+  value: number;
+  status: "active" | "done";
+}
+interface ItemState {
+  nextId: number;
+  itemsById: Record<string, Item>;
+}
+interface ItemData {
+  nextId: number;
+  items: Item[];
+}
+type ItemEvent =
+  | { type: "CREATE"; value: number }
+  | { type: "SET"; id: string; value: number; status?: "active" | "done" }
+  | { type: "DELETE"; id: string };
+
+function reduceItem(state: ItemState, event: ItemEvent): { state: ItemState; effects: AnyReducerEffect[] } {
+  if (event.type === "CREATE") {
+    const id = String(state.nextId);
+    return {
+      state: {
+        nextId: state.nextId + 1,
+        itemsById: { ...state.itemsById, [id]: { id, value: event.value, status: "active" } },
+      },
+      effects: [],
+    };
+  }
+  if (event.type === "SET") {
+    const existing = state.itemsById[event.id];
+    if (!existing) return { state, effects: [] };
+    return {
+      state: {
+        ...state,
+        itemsById: {
+          ...state.itemsById,
+          [event.id]: { ...existing, value: event.value, status: event.status ?? existing.status },
+        },
+      },
+      effects: [],
+    };
+  }
+  const { [event.id]: _removed, ...rest } = state.itemsById;
+  return { state: { ...state, itemsById: rest }, effects: [] };
+}
+
+class ContractStore extends ReducerBackedStore<Item, ItemState, ItemEvent, ItemData> {
+  constructor(path: string | undefined, storageMode?: FileStorageMode) {
+    super(
+      {
+        baseDir: join(tmpdir(), "pi-loop-contract"),
+        storageMode,
+        reduce: reduceItem,
+        toReducerState: (nextId, entries) => ({ nextId, itemsById: Object.fromEntries(entries.entries()) }),
+        fromReducerState: (state) => ({ nextId: state.nextId, entries: new Map(Object.entries(state.itemsById)) }),
+        serialize: (nextId, entries) => ({ nextId, items: Array.from(entries.values()) }),
+        deserialize: (data) => ({ nextId: data.nextId, entries: new Map(data.items.map((item) => [item.id, item])) }),
+      },
+      path,
+    );
+  }
+
+  create(value: number): Item {
+    return this.withLock(() => {
+      this.applyReducerEvent({ type: "CREATE", value });
+      return this.entries.get(String(this.nextId - 1))!;
+    });
+  }
+
+  update(id: string, value: number, status?: "active" | "done"): Item | undefined {
+    return this.withLock(
+      () => {
+        if (!this.entries.has(id)) return undefined;
+        this.applyReducerEvent({ type: "SET", id, value, status });
+        return this.entries.get(id);
+      },
+      (res) => res !== undefined,
+    );
+  }
+
+  mutateThenReject(id: string, value: number): false {
+    return this.withLock(
+      () => {
+        this.applyReducerEvent({ type: "SET", id, value });
+        return false as const;
+      },
+      () => false,
+    );
+  }
+
+  mutateThenThrow(id: string, value: number): never {
+    return this.withLock(() => {
+      this.applyReducerEvent({ type: "SET", id, value });
+      throw new Error("intentional failure");
+    });
+  }
+
+  remove(id: string): boolean {
+    return this.withLock(
+      () => {
+        if (!this.entries.has(id)) return false;
+        this.applyReducerEvent({ type: "DELETE", id });
+        return true;
+      },
+      (removed) => removed,
+    );
+  }
+}
+
+describe.each<FileStorageMode>(["json", "sqlite"])("StorageBackend contract (%s)", (mode) => {
+  let dir: string;
+  const openStores: Array<{ dispose(): void }> = [];
+
+  function track<T extends { dispose(): void }>(store: T): T {
+    openStores.push(store);
+    return store;
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), `pi-loop-contract-${mode}-`));
+  });
+
+  afterEach(() => {
+    for (const store of openStores.splice(0)) store.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("persists mutations and reflects peer updates across separate store instances", () => {
+    const path = join(dir, "loops-session-a.json");
+    const a = track(new ContractStore(path, mode));
+    const b = track(new ContractStore(path, mode));
+
+    const first = a.create(10);
+    expect(b.get(first.id)).toEqual({ id: "1", value: 10, status: "active" });
+
+    b.update("1", 25, "done");
+    expect(a.get("1")).toEqual({ id: "1", value: 25, status: "done" });
+    expect(a.list()).toEqual([{ id: "1", value: 25, status: "done" }]);
+  });
+
+  it("rolls back both disk and in-memory state when shouldSave returns false or callback throws", () => {
+    const path = join(dir, "loops-rollback.json");
+    const a = track(new ContractStore(path, mode));
+    const b = track(new ContractStore(path, mode));
+    a.create(1);
+
+    expect(a.mutateThenReject("1", 999)).toBe(false);
+    expect(a.get("1")?.value).toBe(1);
+    expect(b.get("1")?.value).toBe(1);
+
+    expect(() => a.mutateThenThrow("1", 777)).toThrow("intentional failure");
+    expect(a.get("1")?.value).toBe(1);
+    expect(b.get("1")?.value).toBe(1);
+  });
+
+  it("throws StoreCorruptionError when backing file is corrupt", () => {
+    const path = join(dir, mode === "sqlite" ? "corrupt.sqlite" : "corrupt.json");
+    writeFileSync(path, "this is definitely not valid storage bytes");
+
+    expect(() => new ContractStore(path, mode)).toThrow(StoreCorruptionError);
+  });
+
+  it("deleteFileIfEmpty removes backing state only when empty and dispose is idempotent", () => {
+    const path = join(dir, "loops-empty.json");
+    const store = track(new ContractStore(path, mode));
+    store.create(5);
+    expect(store.deleteFileIfEmpty()).toBe(false);
+
+    expect(store.remove("1")).toBe(true);
+    expect(store.deleteFileIfEmpty()).toBe(true);
+    expect(store.deleteFileIfEmpty()).toBe(false);
+
+    expect(() => {
+      store.dispose();
+      store.dispose();
+    }).not.toThrow();
+  });
+});
+
+describe("SQLite backend specifics", () => {
+  let dir: string;
+  const openStores: Array<{ dispose(): void }> = [];
+  const prevStorageEnv = process.env.PI_LOOP_STORAGE;
+
+  function track<T extends { dispose(): void }>(store: T): T {
+    openStores.push(store);
+    return store;
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "pi-loop-sqlite-spec-"));
+  });
+
+  afterEach(() => {
+    if (prevStorageEnv === undefined) delete process.env.PI_LOOP_STORAGE;
+    else process.env.PI_LOOP_STORAGE = prevStorageEnv;
+    for (const store of openStores.splice(0)) store.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("isolates multiple session scopes in one loops.sqlite while keeping tasks in tasks.sqlite", () => {
+    const loopA = resolveSqliteLocation(join(dir, "loops-s1.json"));
+    const loopB = resolveSqliteLocation(join(dir, "loops-s2.json"));
+    const loopProj = resolveSqliteLocation(join(dir, "loops.json"));
+    const taskA = resolveSqliteLocation(join(dir, "tasks-s1.json"));
+
+    expect(loopA.dbPath).toBe(join(dir, "loops.sqlite"));
+    expect(loopB.dbPath).toBe(join(dir, "loops.sqlite"));
+    expect(loopProj.dbPath).toBe(join(dir, "loops.sqlite"));
+    expect(taskA.dbPath).toBe(join(dir, "tasks.sqlite"));
+    expect(loopA.scopeKey).toBe("session:s1");
+    expect(loopB.scopeKey).toBe("session:s2");
+    expect(loopProj.scopeKey).toBe("project");
+    expect(taskA.scopeKey).toBe("session:s1");
+
+    const storeA = track(new ContractStore(join(dir, "loops-s1.json"), "sqlite"));
+    const storeB = track(new ContractStore(join(dir, "loops-s2.json"), "sqlite"));
+    storeA.create(100);
+    storeB.create(200);
+
+    expect(storeA.list()).toEqual([{ id: "1", value: 100, status: "active" }]);
+    expect(storeB.list()).toEqual([{ id: "1", value: 200, status: "active" }]);
+  });
+
+  it("performs one-way idempotent import from legacy JSON without deleting the original", () => {
+    const jsonPath = join(dir, "loops-migrate.json");
+    const legacy = track(new ContractStore(jsonPath, "json"));
+    legacy.create(42);
+    legacy.create(84);
+    const originalRaw = readFileSync(jsonPath, "utf-8");
+
+    const firstSqlite = track(new ContractStore(jsonPath, "sqlite"));
+    expect(firstSqlite.list()).toEqual([
+      { id: "1", value: 42, status: "active" },
+      { id: "2", value: 84, status: "active" },
+    ]);
+    expect(existsSync(jsonPath)).toBe(true);
+    expect(readFileSync(jsonPath, "utf-8")).toBe(originalRaw);
+
+    // Mutate SQLite; reopening must NOT re-import from the untouched JSON file.
+    firstSqlite.remove("1");
+    firstSqlite.create(99);
+    const secondSqlite = track(new ContractStore(jsonPath, "sqlite"));
+    expect(secondSqlite.list()).toEqual([
+      { id: "2", value: 84, status: "active" },
+      { id: "3", value: 99, status: "active" },
+    ]);
+  });
+
+  it("activates SQLite for LoopStore and TaskStore via PI_LOOP_STORAGE=sqlite while keeping memory stores fileless", () => {
+    process.env.PI_LOOP_STORAGE = "sqlite";
+
+    const memLoop = track(new LoopStore());
+    expect(memLoop.storageKind).toBe("memory");
+
+    const loopStore = track(new LoopStore(join(dir, "loops", "loops-s1.json")));
+    const taskStore = track(new TaskStore(join(dir, "tasks", "tasks-s1.json")));
+    expect(loopStore.storageKind).toBe("sqlite");
+    expect(taskStore.storageKind).toBe("sqlite");
+
+    const loop = loopStore.create({ type: "dynamic" }, "check status", { recurring: true });
+    const task = taskStore.create("fix bug", "details");
+
+    expect(existsSync(join(dir, "loops", "loops.sqlite"))).toBe(true);
+    expect(existsSync(join(dir, "tasks", "tasks.sqlite"))).toBe(true);
+
+    const reopenedLoop = track(new LoopStore(join(dir, "loops", "loops-s1.json")));
+    const reopenedTask = track(new TaskStore(join(dir, "tasks", "tasks-s1.json")));
+    expect(reopenedLoop.get(loop.id)?.prompt).toBe("check status");
+    expect(reopenedTask.get(task.id)?.subject).toBe("fix bug");
+  });
+
+  it("matches JSON backend state identically under randomized command sequences", () => {
+    const cmdArb = fc.oneof(
+      fc.record({ kind: fc.constant("create" as const), value: fc.integer({ min: -100, max: 100 }) }),
+      fc.record({
+        kind: fc.constant("update" as const),
+        id: fc.integer({ min: 1, max: 8 }).map(String),
+        value: fc.integer({ min: -100, max: 100 }),
+        status: fc.constantFrom("active" as const, "done" as const),
+      }),
+      fc.record({ kind: fc.constant("remove" as const), id: fc.integer({ min: 1, max: 8 }).map(String) }),
+    );
+
+    fc.assert(
+      fc.property(fc.array(cmdArb, { minLength: 1, maxLength: 30 }), (commands) => {
+        const subDir = mkdtempSync(join(dir, "prop-"));
+        const jsonStore = new ContractStore(join(subDir, "json.json"), "json");
+        const sqliteStore = new ContractStore(join(subDir, "sql.sqlite"), "sqlite");
+        try {
+          for (const cmd of commands) {
+            if (cmd.kind === "create") {
+              expect(sqliteStore.create(cmd.value)).toEqual(jsonStore.create(cmd.value));
+            } else if (cmd.kind === "update") {
+              expect(sqliteStore.update(cmd.id, cmd.value, cmd.status)).toEqual(
+                jsonStore.update(cmd.id, cmd.value, cmd.status),
+              );
+            } else {
+              expect(sqliteStore.remove(cmd.id)).toEqual(jsonStore.remove(cmd.id));
+            }
+          }
+          const reopenJson = new ContractStore(join(subDir, "json.json"), "json");
+          const reopenSqlite = new ContractStore(join(subDir, "sql.sqlite"), "sqlite");
+          try {
+            expect(reopenSqlite.list()).toEqual(reopenJson.list());
+          } finally {
+            reopenJson.dispose();
+            reopenSqlite.dispose();
+          }
+        } finally {
+          jsonStore.dispose();
+          sqliteStore.dispose();
+        }
+      }),
+      { numRuns: 40 },
+    );
+  });
+});

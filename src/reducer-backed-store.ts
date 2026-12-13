@@ -1,8 +1,12 @@
 import { isAbsolute, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import type { AnyReducerEffect } from "./coordinator.js";
 import { JsonFileStorageBackend } from "./json-storage-backend.js";
+import { SqliteStorageBackend } from "./sqlite-storage-backend.js";
 import {
+  type FileStorageMode,
   MemoryStorageBackend,
+  resolveStorageMode,
   type StorageBackend,
   type StorageKind,
   type StorageTransactionContext,
@@ -29,8 +33,12 @@ export interface ReducerBackedStoreConfig<TEntry extends { id: string }, TState,
   fromReducerState: (state: TState) => { nextId: number; entries: Map<string, TEntry> };
   serialize: (nextId: number, entries: Map<string, TEntry>) => TData;
   deserialize: (data: TData) => { nextId: number; entries: Map<string, TEntry> };
-  /** Optional factory to override the default JSON/memory backend. */
+  /** Optional factory to override the default backend selection. */
   createBackend?: (filePath: string) => StorageBackend<TEntry>;
+  /** Optional explicit file storage mode override (`json` or `sqlite`). */
+  storageMode?: FileStorageMode;
+  /** Optional hook to register additional tables when running on SQLite. */
+  onInitSqliteSchema?: (db: DatabaseSync) => void;
 }
 
 /**
@@ -73,12 +81,23 @@ export abstract class ReducerBackedStore<
       : listIdOrPath.endsWith(".json") || listIdOrPath.endsWith(".sqlite") || listIdOrPath.endsWith(".db")
         ? join(config.baseDir, listIdOrPath)
         : join(config.baseDir, `${listIdOrPath}.json`);
+    const useSqlite = (config.storageMode ?? resolveStorageMode()) === "sqlite"
+      || filePath.endsWith(".sqlite")
+      || filePath.endsWith(".db");
     this.backend = config.createBackend
       ? config.createBackend(filePath)
-      : new JsonFileStorageBackend<TEntry, TData>(filePath, {
-          serialize: config.serialize,
-          deserialize: config.deserialize,
-        });
+      : useSqlite
+        ? new SqliteStorageBackend<TEntry, TData>(filePath, {
+            codec: {
+              serialize: config.serialize,
+              deserialize: config.deserialize,
+            },
+            onInitSchema: config.onInitSqliteSchema,
+          })
+        : new JsonFileStorageBackend<TEntry, TData>(filePath, {
+            serialize: config.serialize,
+            deserialize: config.deserialize,
+          });
     this.filePath = this.backend.path;
     this.load();
   }

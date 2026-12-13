@@ -348,9 +348,10 @@ export class JsonFileStorageBackend<TEntry extends { id: string }, TData> implem
 
   deleteIfEmpty(isEmpty: boolean): boolean {
     if (!isEmpty) return false;
-    try { unlinkSync(this.path); } catch { /* ignore */ }
-    try { unlinkSync(`${this.path}.prev`); } catch { /* ignore */ }
-    return true;
+    let removed = false;
+    try { unlinkSync(this.path); removed = true; } catch { /* ignore */ }
+    try { unlinkSync(`${this.path}.prev`); removed = true; } catch { /* ignore */ }
+    return removed;
   }
 
   close(): void { /* JSON backend opens and closes files per operation */ }

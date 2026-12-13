@@ -1,6 +1,6 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { LoopStore } from "../../src/store.js";
@@ -30,6 +30,13 @@ const command = fc.record({
 });
 
 function bytes(path: string) {
+  const sqlitePath = join(dirname(path), "loops.sqlite");
+  if (!existsSync(path) && existsSync(sqlitePath)) {
+    return [
+      readFileSync(sqlitePath),
+      existsSync(`${sqlitePath}-wal`) ? readFileSync(`${sqlitePath}-wal`) : undefined,
+    ];
+  }
   // First creation has no recovery snapshot; absence itself is part of the oracle.
   return [readFileSync(path, "utf8"), existsSync(`${path}.prev`) ? readFileSync(`${path}.prev`, "utf8") : undefined];
 }
@@ -177,6 +184,7 @@ describe("file-backed workflow restart sequence properties", () => {
         completed++;
         if (completed % 100 === 0) console.log(JSON.stringify({ progress: { campaign: "workflow-restart", current: completed, total: options.numRuns } }));
       } finally {
+        store.dispose();
         clock.mockRestore();
         rmSync(dir, { recursive: true, force: true });
       }

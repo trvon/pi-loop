@@ -1,0 +1,380 @@
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import {
+  type StorageBackend,
+  type StorageSnapshot,
+  type StorageTransactionContext,
+  type StorageTransactionOutcome,
+  StoreCorruptionError,
+} from "./storage-backend.js";
+
+const BUSY_TIMEOUT_MS = 5_000;
+
+const txDbRegistry = new WeakMap<StorageTransactionContext, DatabaseSync>();
+
+/**
+ * Retrieve the active SQLite connection inside a {@link SqliteStorageBackend}
+ * transaction. Returns `undefined` for non-SQLite backends.
+ */
+export function getSqliteTransactionDb(tx: StorageTransactionContext): DatabaseSync | undefined {
+  return txDbRegistry.get(tx);
+}
+
+export interface SqliteStorageCodec<TEntry, TData> {
+  serialize: (nextId: number, entries: Map<string, TEntry>) => TData;
+  deserialize: (data: TData) => StorageSnapshot<TEntry>;
+}
+
+export interface SqliteStorageLocation {
+  dbPath: string;
+  scopeKey: string;
+  legacyJsonPath?: string;
+}
+
+/**
+ * Map a store file path to its SQLite database path, scope key, and optional
+ * legacy JSON path for one-way migration. Loop and task stores always map to
+ * separate SQLite files (`loops.sqlite` vs `tasks.sqlite`).
+ */
+export function resolveSqliteLocation(filePath: string): SqliteStorageLocation {
+  if (filePath.endsWith(".sqlite") || filePath.endsWith(".db")) {
+    return { dbPath: filePath, scopeKey: "default" };
+  }
+  const dir = dirname(filePath);
+  const name = basename(filePath);
+  const loopSession = /^loops-(.+)\.json$/.exec(name);
+  if (loopSession) {
+    return {
+      dbPath: join(dir, "loops.sqlite"),
+      scopeKey: `session:${loopSession[1]}`,
+      legacyJsonPath: filePath,
+    };
+  }
+  if (name === "loops.json") {
+    return {
+      dbPath: join(dir, "loops.sqlite"),
+      scopeKey: "project",
+      legacyJsonPath: filePath,
+    };
+  }
+  const taskSession = /^tasks-(.+)\.json$/.exec(name);
+  if (taskSession) {
+    return {
+      dbPath: join(dir, "tasks.sqlite"),
+      scopeKey: `session:${taskSession[1]}`,
+      legacyJsonPath: filePath,
+    };
+  }
+  if (name === "tasks.json") {
+    return {
+      dbPath: join(dir, "tasks.sqlite"),
+      scopeKey: "project",
+      legacyJsonPath: filePath,
+    };
+  }
+  const stem = name.endsWith(".json") ? name.slice(0, -".json".length) : name;
+  return {
+    dbPath: join(dir, `${stem}.sqlite`),
+    scopeKey: "default",
+    legacyJsonPath: name.endsWith(".json") ? filePath : undefined,
+  };
+}
+
+function isCorruptionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const msg = error.message.toLowerCase();
+  const code = (error as { errcode?: number; code?: string }).code;
+  return (
+    msg.includes("not a database")
+    || msg.includes("malformed")
+    || msg.includes("corrupt")
+    || code === "SQLITE_CORRUPT"
+    || code === "SQLITE_NOTADB"
+  );
+}
+
+function extractStatus(entry: unknown): string | null {
+  if (entry && typeof entry === "object" && "status" in entry) {
+    const status = (entry as { status?: unknown }).status;
+    if (typeof status === "string") return status;
+  }
+  return null;
+}
+
+function extractUpdatedAt(entry: unknown, fallback: number): number {
+  if (entry && typeof entry === "object" && "updatedAt" in entry) {
+    const updatedAt = (entry as { updatedAt?: unknown }).updatedAt;
+    if (typeof updatedAt === "number" && Number.isFinite(updatedAt)) return updatedAt;
+  }
+  return fallback;
+}
+
+export interface SqliteStorageOptions<TEntry, TData> {
+  codec: SqliteStorageCodec<TEntry, TData>;
+  onInitSchema?: (db: DatabaseSync) => void;
+}
+
+export class SqliteStorageBackend<TEntry extends { id: string }, TData> implements StorageBackend<TEntry> {
+  readonly kind = "sqlite" as const;
+  readonly path: string;
+  readonly scopeKey: string;
+  readonly legacyJsonPath: string | undefined;
+
+  private readonly db: DatabaseSync;
+  private readonly codec: SqliteStorageCodec<TEntry, TData>;
+  private lastDataVersion: number | undefined;
+  private hasLoaded = false;
+  private closed = false;
+
+  constructor(filePath: string, options: SqliteStorageOptions<TEntry, TData>) {
+    const location = resolveSqliteLocation(filePath);
+    mkdirSync(dirname(location.dbPath), { recursive: true });
+    this.path = location.dbPath;
+    this.scopeKey = location.scopeKey;
+    this.legacyJsonPath = location.legacyJsonPath;
+    this.codec = options.codec;
+
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(this.path);
+      db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
+      const check = db.prepare("PRAGMA quick_check;").get() as { quick_check?: string } | undefined;
+      if (check?.quick_check !== "ok") {
+        throw new StoreCorruptionError(this.path, new Error(`SQLite quick_check failed: ${check?.quick_check ?? "unknown"}`));
+      }
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("PRAGMA synchronous = FULL;");
+      db.exec("PRAGMA foreign_keys = ON;");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS scopes (
+          scope_key TEXT PRIMARY KEY,
+          next_id INTEGER NOT NULL,
+          imported_from TEXT,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS entries (
+          scope_key TEXT NOT NULL,
+          id TEXT NOT NULL,
+          status TEXT,
+          payload TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (scope_key, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_entries_scope_status
+          ON entries (scope_key, status);
+      `);
+      options.onInitSchema?.(db);
+    } catch (error) {
+      if (db) {
+        try { db.close(); } catch { /* ignore close error during failed open */ }
+      }
+      if (error instanceof StoreCorruptionError) throw error;
+      if (isCorruptionError(error)) throw new StoreCorruptionError(this.path, error);
+      throw error;
+    }
+    this.db = db;
+  }
+
+  private ensureOpen(): void {
+    if (this.closed) {
+      throw new Error(`SQLite store ${this.path} is closed`);
+    }
+  }
+
+  private readDataVersion(): number {
+    const row = this.db.prepare("PRAGMA data_version;").get() as { data_version?: number } | undefined;
+    return Number(row?.data_version ?? 0);
+  }
+
+  private parseLegacyJsonFile(jsonPath: string): StorageSnapshot<TEntry> {
+    const raw = readFileSync(jsonPath, "utf-8");
+    try {
+      const data: TData = JSON.parse(raw);
+      return this.codec.deserialize(data);
+    } catch (error) {
+      throw new StoreCorruptionError(jsonPath, error);
+    }
+  }
+
+  private loadLegacyJsonSnapshot(jsonPath: string): StorageSnapshot<TEntry> {
+    try {
+      return this.parseLegacyJsonFile(jsonPath);
+    } catch (error) {
+      const prevPath = `${jsonPath}.prev`;
+      if (existsSync(prevPath)) {
+        try {
+          return this.parseLegacyJsonFile(prevPath);
+        } catch (prevError) {
+          throw new StoreCorruptionError(jsonPath, { current: error, previous: prevError });
+        }
+      }
+      throw error;
+    }
+  }
+
+  private writeScopeUnlocked(snapshot: StorageSnapshot<TEntry>, importedFrom?: string): void {
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO scopes (scope_key, next_id, imported_from, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(scope_key) DO UPDATE SET
+        next_id = excluded.next_id,
+        imported_from = COALESCE(scopes.imported_from, excluded.imported_from),
+        updated_at = excluded.updated_at
+    `).run(this.scopeKey, snapshot.nextId, importedFrom ?? null, now);
+
+    this.db.prepare("DELETE FROM entries WHERE scope_key = ?").run(this.scopeKey);
+    const insertEntry = this.db.prepare(`
+      INSERT INTO entries (scope_key, id, status, payload, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    for (const [id, entry] of snapshot.entries.entries()) {
+      insertEntry.run(
+        this.scopeKey,
+        id,
+        extractStatus(entry),
+        JSON.stringify(entry),
+        extractUpdatedAt(entry, now),
+      );
+    }
+  }
+
+  private importLegacyJsonIfNeeded(inTransaction: boolean): void {
+    if (!this.legacyJsonPath || !existsSync(this.legacyJsonPath)) return;
+    const existing = this.db.prepare("SELECT 1 FROM scopes WHERE scope_key = ?").get(this.scopeKey);
+    if (existing) return;
+
+    const runImport = () => {
+      const recheck = this.db.prepare("SELECT 1 FROM scopes WHERE scope_key = ?").get(this.scopeKey);
+      if (recheck || !this.legacyJsonPath || !existsSync(this.legacyJsonPath)) return;
+      const snapshot = this.loadLegacyJsonSnapshot(this.legacyJsonPath);
+      this.writeScopeUnlocked(snapshot, this.legacyJsonPath);
+    };
+
+    if (inTransaction) {
+      runImport();
+      return;
+    }
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      runImport();
+      this.db.exec("COMMIT;");
+    } catch (error) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  private readScopeUnlocked(): StorageSnapshot<TEntry> | undefined {
+    const scopeRow = this.db.prepare("SELECT next_id FROM scopes WHERE scope_key = ?").get(this.scopeKey) as
+      | { next_id: number }
+      | undefined;
+    if (!scopeRow) return undefined;
+
+    const entryRows = this.db.prepare("SELECT payload FROM entries WHERE scope_key = ?").all(this.scopeKey) as Array<{
+      payload: string;
+    }>;
+    const parsedEntries = new Map<string, TEntry>();
+    try {
+      for (const row of entryRows) {
+        const entry = JSON.parse(row.payload) as TEntry;
+        parsedEntries.set(entry.id, entry);
+      }
+      // Run through the store's codec deserialize so domain normalizers and
+      // structural validators apply identically on JSON and SQLite.
+      const serialized = this.codec.serialize(Number(scopeRow.next_id), parsedEntries);
+      return this.codec.deserialize(serialized);
+    } catch (error) {
+      throw new StoreCorruptionError(this.path, error);
+    }
+  }
+
+  load(force = false): StorageSnapshot<TEntry> | undefined {
+    this.ensureOpen();
+    this.importLegacyJsonIfNeeded(false);
+    const dataVersion = this.readDataVersion();
+    if (!force && this.hasLoaded && dataVersion === this.lastDataVersion) {
+      return undefined;
+    }
+    const snapshot = this.readScopeUnlocked();
+    this.lastDataVersion = dataVersion;
+    this.hasLoaded = true;
+    return snapshot;
+  }
+
+  withTransaction<T>(
+    fn: (
+      snapshot: StorageSnapshot<TEntry> | undefined,
+      tx: StorageTransactionContext,
+    ) => StorageTransactionOutcome<T, TEntry>,
+  ): T {
+    this.ensureOpen();
+    this.db.exec("BEGIN IMMEDIATE;");
+    const tx: StorageTransactionContext = {
+      kind: this.kind,
+      path: this.path,
+      scopeKey: this.scopeKey,
+    };
+    txDbRegistry.set(tx, this.db);
+    try {
+      this.importLegacyJsonIfNeeded(true);
+      const loaded = this.readScopeUnlocked();
+      const outcome = fn(loaded, tx);
+      if (outcome.save && outcome.next) {
+        this.writeScopeUnlocked(outcome.next);
+        this.db.exec("COMMIT;");
+        this.lastDataVersion = this.readDataVersion();
+        this.hasLoaded = true;
+      } else {
+        this.db.exec("ROLLBACK;");
+      }
+      return outcome.result;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* already rolled back */ }
+      throw error;
+    } finally {
+      txDbRegistry.delete(tx);
+    }
+  }
+
+  /**
+   * Run a read-only query against the underlying SQLite connection.
+   * Intended for backend-specific extensions (e.g. monitor receipts).
+   */
+  withReadConnection<T>(fn: (db: DatabaseSync, scopeKey: string) => T): T {
+    this.ensureOpen();
+    return fn(this.db, this.scopeKey);
+  }
+
+  deleteIfEmpty(isEmpty: boolean): boolean {
+    if (!isEmpty) return false;
+    this.ensureOpen();
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const countRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM entries WHERE scope_key = ?").get(this.scopeKey) as {
+        cnt: number;
+      };
+      if (Number(countRow.cnt) > 0) {
+        this.db.exec("ROLLBACK;");
+        return false;
+      }
+      const changes = this.db.prepare("DELETE FROM scopes WHERE scope_key = ?").run(this.scopeKey);
+      this.db.exec("COMMIT;");
+      this.lastDataVersion = this.readDataVersion();
+      this.hasLoaded = true;
+      return Number(changes.changes) > 0;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.close();
+    } catch { /* ignore double-close */ }
+  }
+}

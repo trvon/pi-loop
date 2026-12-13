@@ -1,4 +1,9 @@
 export type StorageKind = "memory" | "json" | "sqlite";
+export type FileStorageMode = "json" | "sqlite";
+
+export function resolveStorageMode(env = process.env.PI_LOOP_STORAGE): FileStorageMode {
+  return env?.trim().toLowerCase() === "sqlite" ? "sqlite" : "json";
+}
 
 export class StoreCorruptionError extends Error {
   constructor(filePath: string, cause?: unknown) {
