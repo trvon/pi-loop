@@ -754,4 +754,103 @@ describe("SQLite backend specifics", () => {
     expect(remaining).toContain("session:stale-with-receipt");
     expect(remaining).toContain("project");
   });
+
+  it("invokes onDeleteScope for side tables when pruning stale empty scopes", () => {
+    const sessionPath = join(dir, "side-prune-current.json");
+    const dbPath = join(dir, "side-prune-current.sqlite");
+    const codec = {
+      serialize: (nextId: number, entries: Map<string, Item>) => ({ nextId, items: Array.from(entries.values()) }),
+      deserialize: (data: ItemData) => ({ nextId: data.nextId, entries: new Map(data.items.map((i) => [i.id, i])) }),
+    };
+    const backend = new SqliteStorageBackend<Item, ItemData>(dbPath, {
+      codec,
+      onInitSchema: (db) => {
+        db.exec("CREATE TABLE IF NOT EXISTS side_notes (scope_key TEXT NOT NULL, note TEXT NOT NULL)");
+      },
+      extraTables: ["side_notes"],
+      onDeleteScope: (db, scopeKey) => {
+        db.prepare("DELETE FROM side_notes WHERE scope_key = ?").run(scopeKey);
+      },
+    });
+    const now = Date.now();
+    const oldTs = now - 60 * 24 * 60 * 60 * 1000;
+    try {
+      backend.withWriteConnection((db) => {
+        db.prepare("INSERT INTO scopes (scope_key, next_id, imported_from, updated_at) VALUES ('session:orphan-side', 1, NULL, ?)").run(oldTs);
+        db.prepare("INSERT INTO side_notes (scope_key, note) VALUES ('session:orphan-side', 'cleanup-me')").run();
+      });
+      expect(backend.pruneStaleEmptyScopes(30 * 24 * 60 * 60 * 1000, now)).toBe(1);
+      const remainingNotes = backend.withReadConnection((db) =>
+        Number((db.prepare("SELECT COUNT(*) AS cnt FROM side_notes WHERE scope_key = 'session:orphan-side'").get() as { cnt: number }).cnt),
+      );
+      expect(remainingNotes).toBe(0);
+    } finally {
+      backend.close();
+    }
+    expect(existsSync(sessionPath)).toBe(false);
+  });
+
+  it("does not create WAL sidecars on read-only receipt lookup and rejects valid-schema corrupted pages", () => {
+    const sessionPath = join(dir, "loops-sidecar.json");
+    const dbPath = join(dir, "loops.sqlite");
+    const prevStorage = process.env.PI_LOOP_STORAGE;
+    process.env.PI_LOOP_STORAGE = "sqlite";
+    let entryId = "";
+    let createdAt = 0;
+    let waitAttachedAt = 0;
+    try {
+      const store = new LoopStore(sessionPath);
+      try {
+        const entry = store.create({ type: "dynamic" }, "Sidecar check", {
+          recurring: true,
+          workflow: {
+            version: 1,
+            initialState: "run",
+            states: { run: { prompt: "Run.", on: { done: "done" } }, done: { prompt: "Done.", terminal: "completed" } },
+          },
+        });
+        entryId = entry.id;
+        createdAt = entry.createdAt;
+        const wait = store.attachWorkflowMonitor(entry.id, "m-sc", { stateId: "run", transitionSeq: 0, definitionRevision: 1 })!.workflow!.waitingMonitor!;
+        waitAttachedAt = wait.attachedAt;
+        store.settleWorkflowMonitorWait(entry.id, wait, 5000, { status: "completed", exitCode: 0, observedAt: 5000 });
+      } finally {
+        store.dispose();
+      }
+    } finally {
+      if (prevStorage === undefined) delete process.env.PI_LOOP_STORAGE;
+      else process.env.PI_LOOP_STORAGE = prevStorage;
+    }
+
+    // Remove WAL sidecars after clean close and verify read-only lookup does not recreate them.
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
+    expect(existsSync(`${dbPath}-wal`)).toBe(false);
+    expect(existsSync(`${dbPath}-shm`)).toBe(false);
+
+    const found = readWorkflowMonitorReceipt(sessionPath, {
+      workflowId: entryId,
+      workflowCreatedAt: createdAt,
+      stateId: "run",
+      transitionSeq: 0,
+      monitorId: "m-sc",
+      attachedAt: waitAttachedAt,
+    });
+    expect(found).toMatchObject({ monitorId: "m-sc", status: "completed", exitCode: 0 });
+    expect(existsSync(`${dbPath}-wal`)).toBe(false);
+    expect(existsSync(`${dbPath}-shm`)).toBe(false);
+
+    // Corrupt a data page past page 1 (valid sqlite_master schema, corrupt B-tree page) and ensure quick_check catches it.
+    const bytes = readFileSync(dbPath);
+    const corrupted = Buffer.from(bytes);
+    const pageSize = corrupted.readUInt16BE(16) || 4096;
+    if (corrupted.length > pageSize * 2) {
+      corrupted.fill(0xff, pageSize * 2, pageSize * 2 + 256);
+    } else {
+      corrupted.fill(0xff, pageSize, pageSize + 256);
+    }
+    const corruptPageDb = join(dir, "corrupt-page.sqlite");
+    writeFileSync(corruptPageDb, corrupted);
+    expect(() => listWorkflowMonitorReceipts(corruptPageDb)).toThrow(StoreCorruptionError);
+  });
 });

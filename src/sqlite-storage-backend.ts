@@ -1,6 +1,7 @@
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import {
   type StorageBackend,
   type StorageSnapshot,
@@ -632,31 +633,34 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     const hasReceiptsTable = Boolean(
       this.stmt("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workflow_monitor_receipts'").get(),
     );
-    const sql = hasReceiptsTable
+    const selectSql = hasReceiptsTable
       ? `
-        DELETE FROM scopes
-        WHERE scope_key IN (
-          SELECT s.scope_key FROM scopes s
-          WHERE s.scope_key LIKE 'session:%'
-            AND s.scope_key != ?
-            AND s.updated_at < ?
-            AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.scope_key = s.scope_key)
-            AND NOT EXISTS (SELECT 1 FROM workflow_monitor_receipts r WHERE r.scope_key = s.scope_key)
-          LIMIT ?
-        )
+        SELECT s.scope_key FROM scopes s
+        WHERE s.scope_key LIKE 'session:%'
+          AND s.scope_key != ?
+          AND s.updated_at < ?
+          AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.scope_key = s.scope_key)
+          AND NOT EXISTS (SELECT 1 FROM workflow_monitor_receipts r WHERE r.scope_key = s.scope_key)
+        LIMIT ?
       `
       : `
-        DELETE FROM scopes
-        WHERE scope_key IN (
-          SELECT s.scope_key FROM scopes s
-          WHERE s.scope_key LIKE 'session:%'
-            AND s.scope_key != ?
-            AND s.updated_at < ?
-            AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.scope_key = s.scope_key)
-          LIMIT ?
-        )
+        SELECT s.scope_key FROM scopes s
+        WHERE s.scope_key LIKE 'session:%'
+          AND s.scope_key != ?
+          AND s.updated_at < ?
+          AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.scope_key = s.scope_key)
+        LIMIT ?
       `;
-    return Number(this.stmt(sql).run(this.scopeKey, cutoffMs, STALE_SCOPE_PRUNE_BATCH).changes);
+    const candidates = this.stmt(selectSql).all(this.scopeKey, cutoffMs, STALE_SCOPE_PRUNE_BATCH) as Array<{ scope_key: string }>;
+    if (candidates.length === 0) return 0;
+
+    const deleteScope = this.stmt("DELETE FROM scopes WHERE scope_key = ?");
+    let pruned = 0;
+    for (const { scope_key: scopeKey } of candidates) {
+      this.onDeleteScope?.(this.db, scopeKey);
+      pruned += Number(deleteScope.run(scopeKey).changes);
+    }
+    return pruned;
   }
 
   /**
@@ -689,6 +693,8 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
 export interface ReadOnlySqliteOptions {
   extraTables?: readonly string[];
   extraIndexes?: readonly string[];
+  /** Maximum database file size in bytes for running full-file `PRAGMA quick_check(1)` on open (default 8 MiB). */
+  quickCheckMaxBytes?: number;
 }
 
 /**
@@ -707,11 +713,22 @@ export function withReadOnlySqlite<T>(
 
   const allowedTables = new Set<string>([...BASE_TABLES, ...(options.extraTables ?? [])]);
   const allowedIndexes = new Set<string>([...BASE_INDEXES, ...(options.extraIndexes ?? [])]);
+  const hasWalSidecars = existsSync(`${location.dbPath}-wal`) || existsSync(`${location.dbPath}-shm`);
+  // When no WAL sidecars exist, open with immutable=1 so SQLite does not create
+  // -wal/-shm sidecar files in the store directory during a read-only lookup.
+  const openTarget = hasWalSidecars ? location.dbPath : `${pathToFileURL(location.dbPath).href}?mode=ro&immutable=1`;
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(location.dbPath, { readOnly: true, defensive: true });
+    db = new DatabaseSync(openTarget, { readOnly: true, defensive: true });
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
     db.exec("PRAGMA trusted_schema = OFF;");
+    const quickCheckMaxBytes = options.quickCheckMaxBytes ?? DEFAULT_QUICK_CHECK_MAX_BYTES;
+    if (statSync(location.dbPath).size <= quickCheckMaxBytes) {
+      const check = db.prepare("PRAGMA quick_check(1);").get() as { quick_check?: string } | undefined;
+      if (check?.quick_check !== "ok") {
+        throw new StoreCorruptionError(location.dbPath, new Error(`SQLite quick_check failed: ${check?.quick_check ?? "unknown"}`));
+      }
+    }
     const existingTables = inspectSchemaObjects(db, location.dbPath, allowedTables, allowedIndexes);
     return fn(db, location.scopeKey, existingTables);
   } catch (error) {
