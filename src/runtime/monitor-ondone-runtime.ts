@@ -9,7 +9,14 @@ import {
   reduceMonitorCompletionEvent,
 } from "../monitor-completion-coordinator.js";
 import type { MonitorManager } from "../monitor-manager.js";
-import type { LoopEntry, MonitorEntry, WorkflowMonitorSettlement, WorkflowMonitorWait } from "../types.js";
+import type {
+  LoopEntry,
+  MonitorEntry,
+  WorkflowMonitorSettlement,
+  WorkflowMonitorTerminalObservation,
+  WorkflowMonitorWait,
+} from "../types.js";
+import { isWorkflowMonitorTerminalStatus } from "../workflow-monitor-receipts.js";
 
 export interface MonitorOnDoneRuntimeOptions {
   monitorManager: MonitorManager;
@@ -22,6 +29,7 @@ export interface MonitorOnDoneRuntimeOptions {
     id: string,
     expected: WorkflowMonitorWait,
     now: number,
+    observation?: WorkflowMonitorTerminalObservation,
   ) => WorkflowMonitorSettlement;
   rearmWorkflow: (entry: LoopEntry) => void;
   wakeWorkflow: (entry: LoopEntry, monitor: MonitorEntry | undefined) => void;
@@ -142,10 +150,21 @@ export function createMonitorOnDoneRuntime(options: MonitorOnDoneRuntimeOptions)
 
     const deliver = (monitor?: MonitorEntry) => {
       if (!isContextCurrent()) return;
-      const settlement = settleWorkflowMonitorWait(entry.id, wait, Date.now());
+      const now = Date.now();
+      const observed = monitor ?? monitorManager.get(wait.monitorId);
+      const observation: WorkflowMonitorTerminalObservation | undefined = observed && isWorkflowMonitorTerminalStatus(observed.status)
+        ? {
+            status: observed.status,
+            ...(observed.exitCode !== undefined ? { exitCode: observed.exitCode } : {}),
+            ...(observed.signal !== undefined ? { signal: observed.signal } : {}),
+            ...(observed.stopReason !== undefined ? { stopReason: observed.stopReason } : {}),
+            observedAt: observed.completedAt ?? now,
+          }
+        : undefined;
+      const settlement = settleWorkflowMonitorWait(entry.id, wait, now, observation);
       if (settlement.kind !== "resumed" || settlement.entry.status !== "active") return;
       rearmWorkflow(settlement.entry);
-      wakeWorkflow(settlement.entry, monitor ?? monitorManager.get(wait.monitorId));
+      wakeWorkflow(settlement.entry, observed);
     };
 
     const registered = monitorManager.onTerminal(wait.monitorId, deliver);

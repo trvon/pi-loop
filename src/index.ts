@@ -133,8 +133,8 @@ export default function (pi: ExtensionAPI) {
     },
     onLoopFire: (entry) => onLoopFire(entry, undefined, "monitor", entry.prompt),
     isContextCurrent: isCurrentExtensionContext,
-    settleWorkflowMonitorWait: (id, expected, now) => {
-      const settlement = store.settleWorkflowMonitorWait(id, expected, now);
+    settleWorkflowMonitorWait: (id, expected, now, observation) => {
+      const settlement = store.settleWorkflowMonitorWait(id, expected, now, observation);
       if (settlement.kind === "expired") {
         emitLoopExpired(settlement.entry, settlement.disposition, "monitor", settlement.reason);
       }
