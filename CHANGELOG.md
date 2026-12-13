@@ -6,6 +6,30 @@
 
 * **tasks:** register the native task tools at `session_start` instead of six seconds after startup. A prompt sent inside that window used to go out with the pre-registration tool set, and the next request carried four more tools plus their prompt guidelines, so the request prefix changed once per session and every provider-side prompt cache missed (a full ~22k-token re-prefill on llama-server). The timer stays as a backstop and an external `pi-tasks` that answered the startup ping still wins.
 
+## [0.8.5](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.4...pi-loop-v0.8.5) (2026-12-13)
+
+
+### Features
+
+* **store:** add SQLite storage backend behind PI_LOOP_STORAGE=sqlite ([5cc18eb](https://github.com/trvon/pi-loop/commit/5cc18eb9cc7ed84690ba87753ccece1bcd0454a6))
+* **workflow:** persist atomic monitor terminal receipts on SQLite ([#243](https://github.com/trvon/pi-loop/issues/243)) ([d301f01](https://github.com/trvon/pi-loop/commit/d301f013edfbb9f1496084f4b3ef5be8a6da96c8))
+
+
+### Bug Fixes
+
+* **sqlite:** harden transactional reads, legacy import tracking, and peer cache invalidation ([0086832](https://github.com/trvon/pi-loop/commit/008683240a736435b9d6083930dea7c60bcdbbfa))
+* **store:** address Copilot review findings across stack ([#244](https://github.com/trvon/pi-loop/issues/244)-[#246](https://github.com/trvon/pi-loop/issues/246)) ([917db57](https://github.com/trvon/pi-loop/commit/917db577ca376bdc31a93abe3eb47148b6d956b8))
+* **store:** close backend handle when constructor initial load throws ([d688b01](https://github.com/trvon/pi-loop/commit/d688b01a3f9efa4c8b1f13886c3d48b552c508a9))
+* **store:** close backend on failed initial load and cover SQLite hooks ([fba2e86](https://github.com/trvon/pi-loop/commit/fba2e86e1d80b6d0e0022cb40cb4c5fb8c8b780c))
+* **store:** harden transaction rollback, lifecycle disposal, and scope path handling ([2c0bae7](https://github.com/trvon/pi-loop/commit/2c0bae7775149b2989bcc0207a602cb28bfb8b98))
+* **workflow:** harden monitor receipt cleanup and finite observation validation ([a786841](https://github.com/trvon/pi-loop/commit/a78684196cd61db908ab10becade7dd43b32a73d))
+
+
+### Performance Improvements
+
+* **sqlite:** cache prepared statements, diff-write rows, and skip redundant DDL ([5de4711](https://github.com/trvon/pi-loop/commit/5de471148e175174fe1c94b49fbea10588720148))
+* **sqlite:** cache prepared statements, diff-write rows, and skip redundant DDL (4/4) ([60eed3f](https://github.com/trvon/pi-loop/commit/60eed3fe45ca71405f32b9e38af94fc61374d3ed))
+
 ## [0.8.4](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.3...pi-loop-v0.8.4) (2026-12-07)
 
 
