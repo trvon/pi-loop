@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AnyReducerEffect } from "../src/coordinator.js";
 import { ReducerBackedStore, StoreCorruptionError } from "../src/reducer-backed-store.js";
 import { resolveLoopStorePath, resolveTaskStorePath } from "../src/runtime/scope.js";
-import { resolveSqliteLocation } from "../src/sqlite-storage-backend.js";
+import { getSqliteTransactionDb, resolveSqliteLocation, SqliteStorageBackend } from "../src/sqlite-storage-backend.js";
 import type { FileStorageMode } from "../src/storage-backend.js";
 import { LoopStore } from "../src/store.js";
 import { TaskStore } from "../src/task-store.js";
@@ -378,5 +378,36 @@ describe("SQLite backend specifics", () => {
     expect(taskPath.startsWith(join(dir, ".pi", "tasks"))).toBe(true);
     expect(resolveSqliteLocation(loopPath).dbPath).toBe(join(dir, ".pi", "loops", "loops.sqlite"));
     expect(resolveSqliteLocation(taskPath).dbPath).toBe(join(dir, ".pi", "tasks", "tasks.sqlite"));
+  });
+
+  it("exposes SQLite transaction, read, and write connection hooks cleanly", () => {
+    const backend = new SqliteStorageBackend<Item, ItemData>(join(dir, "hooks.sqlite"), {
+      codec: {
+        serialize: (nextId, entries) => ({ nextId, items: Array.from(entries.values()) }),
+        deserialize: (data) => ({ nextId: data.nextId, entries: new Map(data.items.map((i) => [i.id, i])) }),
+      },
+      onInitSchema: (db) => {
+        db.exec("CREATE TABLE IF NOT EXISTS side_notes (scope_key TEXT NOT NULL, note TEXT NOT NULL)");
+      },
+    });
+    try {
+      backend.withTransaction((_snap, tx) => {
+        const db = getSqliteTransactionDb(tx);
+        expect(db).toBeDefined();
+        db!.prepare("INSERT INTO side_notes (scope_key, note) VALUES (?, ?)").run(tx.scopeKey!, "inside-tx");
+        return { result: undefined, save: true, next: { nextId: 1, entries: new Map() } };
+      });
+      const count = backend.withReadConnection((db, scopeKey) => {
+        const row = db.prepare("SELECT COUNT(*) AS cnt FROM side_notes WHERE scope_key = ?").get(scopeKey) as { cnt: number };
+        return Number(row.cnt);
+      });
+      expect(count).toBe(1);
+      const deleted = backend.withWriteConnection((db, scopeKey) => {
+        return Number(db.prepare("DELETE FROM side_notes WHERE scope_key = ?").run(scopeKey).changes);
+      });
+      expect(deleted).toBe(1);
+    } finally {
+      backend.close();
+    }
   });
 });
