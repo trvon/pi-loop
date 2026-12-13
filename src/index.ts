@@ -166,9 +166,9 @@ export default function (pi: ExtensionAPI) {
     const operationGeneration = sessionGeneration;
 
     const pending = await hasPendingTasks();
+    if (pending <= 0 || store !== operationStore || sessionGeneration !== operationGeneration) return false;
     const current = operationStore.get(entry.id);
-    if (pending <= 0 || store !== operationStore || sessionGeneration !== operationGeneration
-      || current?.createdAt !== entry.createdAt) return false;
+    if (current?.createdAt !== entry.createdAt) return false;
 
     debug(`loop #${entry.id} — bootstrapping existing pending tasks (${pending})`);
     onLoopFire(entry);
@@ -519,7 +519,13 @@ export default function (pi: ExtensionAPI) {
     },
     shutdownMonitors: () => monitorManager.shutdown(),
     closeStore: () => {
-      if (!Array.from(memoryLoopStores.values()).includes(store)) store.dispose();
+      if (!Array.from(memoryLoopStores.values()).includes(store)) {
+        store.dispose();
+        store = new LoopStore(undefined, defaultLoopExpiryMs);
+        widget.setStore(store);
+        scheduler = createScheduler(store);
+        triggerSystem = new TriggerSystem(pi, scheduler, store, (entry, origin) => onLoopFire(entry, undefined, origin));
+      }
     },
     hasPendingTasks,
     cleanDoneTasks,

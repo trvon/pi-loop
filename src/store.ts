@@ -272,7 +272,7 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
         payload: { id, event },
       });
       return { entry: this.entries.get(id), applied: true };
-    });
+    }, (result) => result.applied);
   }
 
   pause(id: string, kind: LoopPauseKind = "administrative", reason?: string): LoopEntry | undefined {
@@ -432,25 +432,27 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
 
       const changedFields: string[] = [];
       const now = Date.now();
+      const updated: LoopEntry = { ...current };
 
       if (fields.trigger !== undefined) {
-        current.trigger = fields.trigger;
+        updated.trigger = fields.trigger;
         changedFields.push("trigger");
       }
       if (fields.prompt !== undefined && fields.prompt !== current.prompt) {
-        current.prompt = fields.prompt;
+        updated.prompt = fields.prompt;
         changedFields.push("prompt");
       }
       if (fields.taskBacklog !== undefined && fields.taskBacklog !== current.taskBacklog) {
-        current.taskBacklog = fields.taskBacklog;
+        updated.taskBacklog = fields.taskBacklog;
         changedFields.push("taskBacklog");
       }
       if (changedFields.length > 0) {
-        current.updatedAt = now;
+        updated.updatedAt = now;
+        this.entries.set(id, updated);
       }
 
       return { entry: this.entries.get(id), changedFields };
-    });
+    }, (result) => result.changedFields.length > 0);
   }
 
 

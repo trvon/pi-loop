@@ -129,7 +129,10 @@ export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): voi
 
   function upgradeStoreIfNeeded(ctx: ExtensionContext) {
     if (storeUpgraded) return;
-    if ((getLoopScope() === "session" || getLoopScope() === "memory") && !getPiLoopEnv()) {
+    if (
+      ((getLoopScope() === "session" || getLoopScope() === "memory") && !getPiLoopEnv())
+      || getStore().storageKind === "memory"
+    ) {
       recreateSessionStore(ctx.sessionManager.getSessionId());
     }
     storeUpgraded = true;

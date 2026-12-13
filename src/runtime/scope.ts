@@ -9,6 +9,10 @@ export interface ScopeOptions {
   cwd?: string;
 }
 
+function sanitizeSessionId(sessionId: string): string {
+  return sessionId.replace(/[/\\]/g, "_").replace(/\.\./g, "_");
+}
+
 export function resolveLoopStorePath(options: ScopeOptions, sessionId?: string): string | undefined {
   const cwd = options.cwd ?? process.cwd();
   const { piLoopEnv, loopScope } = options;
@@ -19,7 +23,7 @@ export function resolveLoopStorePath(options: ScopeOptions, sessionId?: string):
   if (piLoopEnv) return piLoopEnv;
   if (loopScope === "memory") return undefined;
   if (loopScope === "session" && sessionId) {
-    return join(cwd, ".pi", "loops", `loops-${sessionId}.json`);
+    return join(cwd, ".pi", "loops", `loops-${sanitizeSessionId(sessionId)}.json`);
   }
   if (loopScope === "session") return undefined;
   return join(cwd, ".pi", "loops", "loops.json");
@@ -37,7 +41,7 @@ export function resolveTaskStorePath(options: ScopeOptions, sessionId?: string):
 
   if (loopScope === "memory") return undefined;
   if (loopScope === "session" && sessionId) {
-    return join(cwd, ".pi", "tasks", `tasks-${sessionId}.json`);
+    return join(cwd, ".pi", "tasks", `tasks-${sanitizeSessionId(sessionId)}.json`);
   }
   if (loopScope === "session") return undefined;
   return join(cwd, ".pi", "tasks", "tasks.json");

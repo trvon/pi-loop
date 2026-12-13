@@ -68,7 +68,11 @@ export abstract class ReducerBackedStore<
       this.backend = new MemoryStorageBackend<TEntry>();
       return;
     }
-    const filePath = isAbsolute(listIdOrPath) ? listIdOrPath : join(config.baseDir, `${listIdOrPath}.json`);
+    const filePath = isAbsolute(listIdOrPath)
+      ? listIdOrPath
+      : listIdOrPath.endsWith(".json") || listIdOrPath.endsWith(".sqlite") || listIdOrPath.endsWith(".db")
+        ? join(config.baseDir, listIdOrPath)
+        : join(config.baseDir, `${listIdOrPath}.json`);
     this.backend = config.createBackend
       ? config.createBackend(filePath)
       : new JsonFileStorageBackend<TEntry, TData>(filePath, {
@@ -92,35 +96,39 @@ export abstract class ReducerBackedStore<
 
   protected withLock<T>(
     fn: (tx: StorageTransactionContext) => T,
-    shouldSave: (result: T) => boolean = () => true,
+    shouldSave?: (result: T) => boolean,
   ): T {
-    return this.backend.withTransaction((loaded, tx) => {
-      if (loaded) {
-        this.nextId = loaded.nextId;
-        this.entries = loaded.entries;
-      }
-      const prevNextId = this.nextId;
-      const prevEntries = new Map(this.entries);
-      let result: T;
-      try {
-        result = fn(tx);
-      } catch (error) {
-        this.nextId = prevNextId;
-        this.entries = prevEntries;
-        throw error;
-      }
-      const save = shouldSave(result);
-      if (!save) {
-        this.nextId = prevNextId;
-        this.entries = prevEntries;
-        return { result, save: false };
-      }
-      return {
-        result,
-        next: { nextId: this.nextId, entries: this.entries },
-        save: true,
-      };
-    });
+    let prevNextId = this.nextId;
+    let prevEntries = new Map(this.entries);
+    try {
+      return this.backend.withTransaction((loaded, tx) => {
+        if (loaded) {
+          this.nextId = loaded.nextId;
+          this.entries = loaded.entries;
+        }
+        prevNextId = this.nextId;
+        prevEntries = new Map(this.entries);
+        const result = fn(tx);
+        const mutated = this.nextId !== prevNextId
+          || prevEntries.size !== this.entries.size
+          || Array.from(this.entries.entries()).some(([id, value]) => prevEntries.get(id) !== value);
+        const save = shouldSave ? shouldSave(result) : mutated;
+        if (!save) {
+          this.nextId = prevNextId;
+          this.entries = prevEntries;
+          return { result, save: false };
+        }
+        return {
+          result,
+          next: { nextId: this.nextId, entries: this.entries },
+          save: true,
+        };
+      });
+    } catch (error) {
+      this.nextId = prevNextId;
+      this.entries = prevEntries;
+      throw error;
+    }
   }
 
   protected applyReducerEvent(event: TEvent): ReducerResult<TState, TEffect> {
@@ -152,6 +160,7 @@ export abstract class ReducerBackedStore<
 
   /** Remove the backing state when the store is empty. No-op for memory stores. */
   deleteFileIfEmpty(): boolean {
+    this.load();
     return this.backend.deleteIfEmpty(this.entries.size === 0);
   }
 
