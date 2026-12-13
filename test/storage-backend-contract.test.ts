@@ -371,6 +371,48 @@ describe("SQLite backend specifics", () => {
     expect(recovered.list()).toEqual([{ id: "1", value: 55, status: "active" }]);
   });
 
+  it("handles NaN observedAt on monitor receipt settlement and clears receipts without rewriting empty scopes", () => {
+    const dbPath = join(dir, "loops-receipt-hardening.sqlite");
+    const store = track(new LoopStore(dbPath));
+    const actor = { sessionId: "s1", runtimeId: "r1" };
+    const wf = store.create({ type: "dynamic" }, "Build", {
+      recurring: true,
+      actor,
+      workflow: {
+        version: 1,
+        initialState: "build",
+        states: {
+          build: { prompt: "Build", on: { done: "done" } },
+          done: { prompt: "Done", terminal: "completed" },
+        },
+      },
+    });
+    const attached = store.attachWorkflowMonitor(
+      wf.id,
+      "m1",
+      { stateId: "build", transitionSeq: 0, definitionRevision: 1 },
+      actor,
+    )!;
+    const wait = attached.workflow!.waitingMonitor!;
+    const settled = store.settleWorkflowMonitorWait(wf.id, wait, 12345, {
+      status: "completed",
+      exitCode: Number.NaN,
+      observedAt: Number.NaN,
+    });
+    expect(settled.kind).toBe("resumed");
+    const receipt = store.getWorkflowMonitorReceipt({
+      workflowId: wf.id,
+      workflowCreatedAt: wf.createdAt,
+      stateId: wait.stateId,
+      transitionSeq: wait.transitionSeq,
+      monitorId: wait.monitorId,
+    });
+    expect(receipt).toMatchObject({ status: "completed", observedAt: 12345 });
+    expect(receipt?.exitCode).toBeUndefined();
+    expect(store.clearWorkflowMonitorReceipts(wf.id)).toBe(1);
+    expect(store.listWorkflowMonitorReceipts()).toEqual([]);
+  });
+
   it("sanitizes path traversal characters in sessionId for loop and task store paths", () => {
     const loopPath = resolveLoopStorePath({ loopScope: "session", cwd: dir }, "../../escape/sess")!;
     const taskPath = resolveTaskStorePath({ loopScope: "session", cwd: dir }, "../../escape/sess")!;

@@ -215,6 +215,9 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
           entries: new Map(data.loops.map((entry) => [entry.id, normalizeLoopEntry(entry)])),
         }),
         onInitSqliteSchema: initWorkflowMonitorReceiptSchema,
+        onDeleteSqliteScope: (db, scopeKey) => {
+          deleteWorkflowMonitorReceiptsForScope(db, scopeKey);
+        },
       },
       listIdOrPath,
     );
@@ -822,6 +825,12 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
       if (observation && isWorkflowMonitorTerminalStatus(observation.status)) {
         const db = getSqliteTransactionDb(tx);
         if (db && tx.scopeKey) {
+          const observedAt = observation.observedAt !== undefined && Number.isFinite(observation.observedAt)
+            ? observation.observedAt
+            : now;
+          const exitCode = observation.exitCode !== undefined && Number.isSafeInteger(observation.exitCode)
+            ? observation.exitCode
+            : undefined;
           insertWorkflowMonitorReceipt(db, {
             scopeKey: tx.scopeKey,
             workflowId: entry.id,
@@ -832,10 +841,10 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
             monitorId: wait.monitorId,
             attachedAt: wait.attachedAt,
             status: observation.status,
-            ...(observation.exitCode !== undefined ? { exitCode: observation.exitCode } : {}),
+            ...(exitCode !== undefined ? { exitCode } : {}),
             ...(observation.signal !== undefined ? { signal: observation.signal } : {}),
             ...(observation.stopReason !== undefined ? { stopReason: observation.stopReason } : {}),
-            observedAt: observation.observedAt ?? now,
+            observedAt,
           });
         }
       }
@@ -871,11 +880,9 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
   /** Explicit operator/test cleanup for persisted workflow monitor receipts. */
   clearWorkflowMonitorReceipts(workflowId?: string): number {
     if (!(this.backend instanceof SqliteStorageBackend)) return 0;
-    return this.withLock((tx) => {
-      const db = getSqliteTransactionDb(tx);
-      if (!db || !tx.scopeKey) return 0;
-      return deleteWorkflowMonitorReceiptsForScope(db, tx.scopeKey, workflowId);
-    });
+    return this.backend.withWriteConnection((db, scopeKey) =>
+      deleteWorkflowMonitorReceiptsForScope(db, scopeKey, workflowId),
+    );
   }
 
   completeWorkflowMonitorWait(id: string, expected: WorkflowMonitorWait): LoopEntry | undefined {
@@ -1015,8 +1022,9 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
   }
 
   expireEventLoopEntries(sessionStartedAt: number): ExpiredLoopRecord[] {
-    return this.withLock(() => {
+    return this.withLock((tx) => {
       const expired: ExpiredLoopRecord[] = [];
+      const db = getSqliteTransactionDb(tx);
       for (const [id, entry] of [...this.entries.entries()]) {
         if (entry.status !== "active") continue;
         if (entry.trigger.type !== "event" && entry.trigger.type !== "hybrid") continue;
@@ -1031,6 +1039,9 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
           entityId: id,
           payload: { id, reason: "resume_event_stale" },
         });
+        if (entry.workflow && db && tx.scopeKey) {
+          deleteWorkflowMonitorReceiptsForWorkflow(db, tx.scopeKey, entry.id, entry.createdAt);
+        }
         expired.push({ entry, disposition: "deleted", reason: "resume_event_stale" });
       }
       return expired;
