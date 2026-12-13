@@ -82,6 +82,12 @@ try {
   const graph = await build({ absWorkingDir: join(temporaryDirectory, "package"), entryPoints: ["dist/index.js"], bundle: true, platform: "node", format: "esm", packages: "external", metafile: true, write: false, logLevel: "silent" });
   assert(Object.keys(graph.metafile.inputs).length <= 5, "compiled entry must not restore the eager many-file internal graph");
   assert.equal(typeof packedApi.diagnoseWorkflowGraph, "function", "packed api must expose graph diagnostics");
+  assert.equal(typeof packedApi.readWorkflowMonitorReceipt, "function", "packed api must expose readWorkflowMonitorReceipt");
+  assert.equal(typeof packedApi.listWorkflowMonitorReceipts, "function", "packed api must expose listWorkflowMonitorReceipts");
+  assert.equal(packedApi.readWorkflowMonitorReceipt(join(temporaryDirectory, "missing-loops.json"), {
+    workflowId: "1", workflowCreatedAt: 1, stateId: "s", transitionSeq: 0, monitorId: "m1", attachedAt: 1,
+  }), undefined, "readWorkflowMonitorReceipt returns undefined without creating a missing file");
+  assert.deepEqual(packedApi.listWorkflowMonitorReceipts(join(temporaryDirectory, "missing-loops.json")), [], "listWorkflowMonitorReceipts returns [] for missing store");
   assert.deepEqual(packedApi.diagnoseWorkflowGraph({
     definition: { version: 1, initialState: "work", states: { work: { prompt: "Work" } } },
     currentState: "work", attemptsByState: { work: 1 },

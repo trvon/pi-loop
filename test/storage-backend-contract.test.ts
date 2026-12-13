@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { listWorkflowMonitorReceipts, readWorkflowMonitorReceipt } from "../src/api.js";
 import type { AnyReducerEffect } from "../src/coordinator.js";
 import { ReducerBackedStore, StoreCorruptionError } from "../src/reducer-backed-store.js";
 import { resolveLoopStorePath, resolveTaskStorePath } from "../src/runtime/scope.js";
@@ -578,5 +579,179 @@ describe("SQLite backend specifics", () => {
     } finally {
       backend.close();
     }
+  });
+
+  it("supports public read-only receipt lookup and listing without creating or mutating files", () => {
+    const missingPath = join(dir, "loops-nonexistent.json");
+    const missingDb = join(dir, "loops.sqlite");
+    expect(readWorkflowMonitorReceipt(missingPath, {
+      workflowId: "1",
+      workflowCreatedAt: 1,
+      stateId: "run",
+      transitionSeq: 0,
+      monitorId: "m1",
+      attachedAt: 1,
+    })).toBeUndefined();
+    expect(listWorkflowMonitorReceipts(missingPath)).toEqual([]);
+    expect(existsSync(missingDb)).toBe(false);
+
+    const sessionA = join(dir, "loops-session-a.json");
+    const sessionB = join(dir, "loops-session-b.json");
+    const prevStorage = process.env.PI_LOOP_STORAGE;
+    process.env.PI_LOOP_STORAGE = "sqlite";
+    try {
+      const storeA = new LoopStore(sessionA);
+      const storeB = new LoopStore(sessionB);
+      try {
+        const entryA = storeA.create({ type: "dynamic" }, "Monitor A", {
+          recurring: true,
+          workflow: {
+            version: 1,
+            initialState: "run",
+            states: { run: { prompt: "Run.", on: { done: "done" } }, done: { prompt: "Done.", terminal: "completed" } },
+          },
+        });
+        const waitA = storeA.attachWorkflowMonitor(entryA.id, "m-a", { stateId: "run", transitionSeq: 0, definitionRevision: 1 })!.workflow!.waitingMonitor!;
+        storeA.settleWorkflowMonitorWait(entryA.id, waitA, 1000, {
+          status: "completed",
+          exitCode: 7,
+          observedAt: 1000,
+        });
+
+        const entryB = storeB.create({ type: "dynamic" }, "Monitor B", {
+          recurring: true,
+          workflow: {
+            version: 1,
+            initialState: "run",
+            states: { run: { prompt: "Run.", on: { done: "done" } }, done: { prompt: "Done.", terminal: "completed" } },
+          },
+        });
+        const waitB = storeB.attachWorkflowMonitor(entryB.id, "m-b", { stateId: "run", transitionSeq: 0, definitionRevision: 1 })!.workflow!.waitingMonitor!;
+        storeB.settleWorkflowMonitorWait(entryB.id, waitB, 2000, {
+          status: "error",
+          exitCode: 2,
+          observedAt: 2000,
+        });
+
+        // Exact identity lookup succeeds for sessionA, returns undefined for mismatched identity or other scope.
+        const found = readWorkflowMonitorReceipt(sessionA, {
+          workflowId: entryA.id,
+          workflowCreatedAt: entryA.createdAt,
+          stateId: waitA.stateId,
+          transitionSeq: waitA.transitionSeq,
+          monitorId: waitA.monitorId,
+          attachedAt: waitA.attachedAt,
+        });
+        expect(found).toMatchObject({ workflowId: entryA.id, monitorId: "m-a", status: "completed", exitCode: 7, observedAt: 1000 });
+        expect(readWorkflowMonitorReceipt(sessionB, {
+          workflowId: entryA.id,
+          workflowCreatedAt: entryA.createdAt,
+          stateId: waitA.stateId,
+          transitionSeq: waitA.transitionSeq,
+          monitorId: waitA.monitorId,
+          attachedAt: waitA.attachedAt,
+        })).toBeUndefined();
+
+        // Scoped listing returns only sessionA's receipt and respects filters.
+        expect(listWorkflowMonitorReceipts(sessionA)).toHaveLength(1);
+        expect(listWorkflowMonitorReceipts(sessionA, { workflowId: entryA.id, workflowCreatedAt: entryA.createdAt })).toHaveLength(1);
+        expect(listWorkflowMonitorReceipts(sessionA, { workflowId: "other" })).toEqual([]);
+      } finally {
+        storeA.dispose();
+        storeB.dispose();
+      }
+    } finally {
+      if (prevStorage === undefined) delete process.env.PI_LOOP_STORAGE;
+      else process.env.PI_LOOP_STORAGE = prevStorage;
+    }
+
+    // Corrupted SQLite file raises StoreCorruptionError on read-only lookup.
+    const badDb = join(dir, "corrupt.sqlite");
+    writeFileSync(badDb, "not a sqlite database");
+    expect(() => readWorkflowMonitorReceipt(badDb, {
+      workflowId: "1",
+      workflowCreatedAt: 1,
+      stateId: "run",
+      transitionSeq: 0,
+      monitorId: "m1",
+      attachedAt: 1,
+    })).toThrow(StoreCorruptionError);
+  });
+
+  it("skips full-file quick_check above quickCheckMaxBytes while still rejecting corrupt/tampered DBs", () => {
+    const dbPath = join(dir, "fast-open.sqlite");
+    const codec = {
+      serialize: (nextId: number, entries: Map<string, Item>) => ({ nextId, items: Array.from(entries.values()) }),
+      deserialize: (data: ItemData) => ({ nextId: data.nextId, entries: new Map(data.items.map((i) => [i.id, i])) }),
+    };
+    const initial = new SqliteStorageBackend<Item, ItemData>(dbPath, { codec });
+    initial.close();
+
+    // Opening with quickCheckMaxBytes: 0 skips quick_check(1) but still loads cleanly.
+    const fast = new SqliteStorageBackend<Item, ItemData>(dbPath, { codec, quickCheckMaxBytes: 0 });
+    expect(fast.load().nextId).toBe(1);
+    fast.close();
+
+    // Corrupt file is still rejected with StoreCorruptionError even when quick_check is skipped.
+    const corruptPath = join(dir, "fast-open-corrupt.sqlite");
+    writeFileSync(corruptPath, "corrupted bytes not a sqlite db");
+    expect(() => new SqliteStorageBackend<Item, ItemData>(corruptPath, { codec, quickCheckMaxBytes: 0 })).toThrow(StoreCorruptionError);
+  });
+
+  it("prunes stale empty session scopes without deleting active, recent, receipt-bearing, or non-session scopes", () => {
+    const sessionCurrent = join(dir, "loops-current.json");
+    const prevStorage = process.env.PI_LOOP_STORAGE;
+    process.env.PI_LOOP_STORAGE = "sqlite";
+    try {
+      const store = new LoopStore(sessionCurrent);
+      store.dispose();
+    } finally {
+      if (prevStorage === undefined) delete process.env.PI_LOOP_STORAGE;
+      else process.env.PI_LOOP_STORAGE = prevStorage;
+    }
+
+    const dbPath = join(dir, "loops.sqlite");
+    const now = Date.now();
+    const oldTs = now - 60 * 24 * 60 * 60 * 1000; // 60 days old
+    const recentTs = now - 60_000; // 1 minute old
+
+    const raw = new DatabaseSync(dbPath);
+    raw.prepare("INSERT OR REPLACE INTO scopes (scope_key, next_id, imported_from, updated_at) VALUES (?, 1, NULL, ?)").run("session:stale-empty", oldTs);
+    raw.prepare("INSERT OR REPLACE INTO scopes (scope_key, next_id, imported_from, updated_at) VALUES (?, 1, NULL, ?)").run("session:recent-empty", recentTs);
+    raw.prepare("INSERT OR REPLACE INTO scopes (scope_key, next_id, imported_from, updated_at) VALUES (?, 2, NULL, ?)").run("session:stale-with-entry", oldTs);
+    raw.prepare("INSERT OR REPLACE INTO entries (scope_key, id, status, payload, updated_at) VALUES (?, '1', 'active', '{\"id\":\"1\"}', ?)").run("session:stale-with-entry", oldTs);
+    raw.prepare("INSERT OR REPLACE INTO scopes (scope_key, next_id, imported_from, updated_at) VALUES (?, 1, NULL, ?)").run("session:stale-with-receipt", oldTs);
+    raw.prepare(`
+      INSERT INTO workflow_monitor_receipts (
+        scope_key, workflow_id, workflow_created_at, state_id, transition_seq,
+        execution_id, monitor_id, attached_at, status, exit_code, signal, stop_reason, observed_at
+      ) VALUES ('session:stale-with-receipt', '1', 100, 'run', 0, NULL, 'm1', 100, 'completed', 0, NULL, NULL, 200)
+    `).run();
+    raw.prepare("INSERT OR REPLACE INTO scopes (scope_key, next_id, imported_from, updated_at) VALUES (?, 1, NULL, ?)").run("project", oldTs);
+    raw.close();
+
+    const backend = new SqliteStorageBackend<Item, ItemData>(sessionCurrent, {
+      codec: {
+        serialize: (nextId, entries) => ({ nextId, items: Array.from(entries.values()) }),
+        deserialize: (data) => ({ nextId: data.nextId, entries: new Map(data.items.map((i) => [i.id, i])) }),
+      },
+      extraTables: ["workflow_monitor_receipts"],
+      extraIndexes: ["idx_workflow_monitor_receipts_lookup"],
+    });
+    try {
+      const pruned = backend.pruneStaleEmptyScopes(30 * 24 * 60 * 60 * 1000, now);
+      expect(pruned).toBe(1);
+    } finally {
+      backend.close();
+    }
+
+    const verify = new DatabaseSync(dbPath, { readOnly: true });
+    const remaining = (verify.prepare("SELECT scope_key FROM scopes ORDER BY scope_key").all() as Array<{ scope_key: string }>).map((r) => r.scope_key);
+    verify.close();
+    expect(remaining).not.toContain("session:stale-empty");
+    expect(remaining).toContain("session:recent-empty");
+    expect(remaining).toContain("session:stale-with-entry");
+    expect(remaining).toContain("session:stale-with-receipt");
+    expect(remaining).toContain("project");
   });
 });

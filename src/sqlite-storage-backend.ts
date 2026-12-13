@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
@@ -10,6 +10,9 @@ import {
 } from "./storage-backend.js";
 
 const BUSY_TIMEOUT_MS = 5_000;
+const DEFAULT_QUICK_CHECK_MAX_BYTES = 8 * 1024 * 1024;
+const DEFAULT_STALE_SCOPE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const STALE_SCOPE_PRUNE_BATCH = 64;
 const BASE_SCHEMA_VERSION = 1;
 const BASE_TABLES = ["scopes", "legacy_imports", "entries"] as const;
 const BASE_INDEXES = ["idx_entries_scope_status"] as const;
@@ -202,6 +205,8 @@ export interface SqliteStorageOptions<TEntry, TData> {
   extraTables?: readonly string[];
   extraIndexes?: readonly string[];
   onDeleteScope?: (db: DatabaseSync, scopeKey: string) => void;
+  /** Maximum database file size in bytes for running full-file `PRAGMA quick_check(1)` on open (default 8 MiB). */
+  quickCheckMaxBytes?: number;
 }
 
 export class SqliteStorageBackend<TEntry extends { id: string }, TData> implements StorageBackend<TEntry> {
@@ -243,9 +248,13 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
       // Disable trusted_schema before any schema or integrity query so untrusted
       // repo databases cannot execute triggers/views/SQL functions on open.
       db.exec("PRAGMA trusted_schema = OFF;");
-      const check = db.prepare("PRAGMA quick_check(1);").get() as { quick_check?: string } | undefined;
-      if (check?.quick_check !== "ok") {
-        throw new StoreCorruptionError(this.path, new Error(`SQLite quick_check failed: ${check?.quick_check ?? "unknown"}`));
+      const quickCheckMaxBytes = options.quickCheckMaxBytes ?? DEFAULT_QUICK_CHECK_MAX_BYTES;
+      const dbSizeBytes = statSync(this.path).size;
+      if (dbSizeBytes <= quickCheckMaxBytes) {
+        const check = db.prepare("PRAGMA quick_check(1);").get() as { quick_check?: string } | undefined;
+        if (check?.quick_check !== "ok") {
+          throw new StoreCorruptionError(this.path, new Error(`SQLite quick_check failed: ${check?.quick_check ?? "unknown"}`));
+        }
       }
       const existingTables = inspectSchemaObjects(db, this.path, allowedTables, allowedIndexes);
       const missingRequired = requiredTables.some((table) => !existingTables.has(table));
@@ -604,6 +613,7 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
       }
       this.onDeleteScope?.(this.db, this.scopeKey);
       const changes = this.stmt("DELETE FROM scopes WHERE scope_key = ?").run(this.scopeKey);
+      this.pruneStaleEmptyScopesUnlocked(Date.now() - DEFAULT_STALE_SCOPE_MAX_AGE_MS);
       const versionBeforeCommit = this.readDataVersion();
       this.db.exec("COMMIT;");
       this.lastDataVersion = versionBeforeCommit;
@@ -616,6 +626,56 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     }
   }
 
+  private pruneStaleEmptyScopesUnlocked(cutoffMs: number): number {
+    // Opportunistically retire stale empty session scopes (never deleting
+    // scopes with entries, receipts, or non-session project/default scopes).
+    const hasReceiptsTable = Boolean(
+      this.stmt("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workflow_monitor_receipts'").get(),
+    );
+    const sql = hasReceiptsTable
+      ? `
+        DELETE FROM scopes
+        WHERE scope_key IN (
+          SELECT s.scope_key FROM scopes s
+          WHERE s.scope_key LIKE 'session:%'
+            AND s.scope_key != ?
+            AND s.updated_at < ?
+            AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.scope_key = s.scope_key)
+            AND NOT EXISTS (SELECT 1 FROM workflow_monitor_receipts r WHERE r.scope_key = s.scope_key)
+          LIMIT ?
+        )
+      `
+      : `
+        DELETE FROM scopes
+        WHERE scope_key IN (
+          SELECT s.scope_key FROM scopes s
+          WHERE s.scope_key LIKE 'session:%'
+            AND s.scope_key != ?
+            AND s.updated_at < ?
+            AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.scope_key = s.scope_key)
+          LIMIT ?
+        )
+      `;
+    return Number(this.stmt(sql).run(this.scopeKey, cutoffMs, STALE_SCOPE_PRUNE_BATCH).changes);
+  }
+
+  /**
+   * Prune up to 64 stale empty `session:*` scopes older than `maxAgeMs`
+   * (default 30 days) that hold no entries or monitor receipts.
+   */
+  pruneStaleEmptyScopes(maxAgeMs = DEFAULT_STALE_SCOPE_MAX_AGE_MS, now = Date.now()): number {
+    this.ensureOpen();
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const pruned = this.pruneStaleEmptyScopesUnlocked(now - maxAgeMs);
+      this.db.exec("COMMIT;");
+      return pruned;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -623,5 +683,44 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     try {
       this.db.close();
     } catch { /* ignore double-close */ }
+  }
+}
+
+export interface ReadOnlySqliteOptions {
+  extraTables?: readonly string[];
+  extraIndexes?: readonly string[];
+}
+
+/**
+ * Open a SQLite store path strictly read-only without creating files, running
+ * migrations, or importing legacy JSON. Returns `undefined` when the backing
+ * SQLite file does not exist.
+ */
+export function withReadOnlySqlite<T>(
+  filePath: string,
+  options: ReadOnlySqliteOptions,
+  fn: (db: DatabaseSync, scopeKey: string, existingTables: ReadonlySet<string>) => T,
+): T | undefined {
+  const location = resolveSqliteLocation(filePath);
+  assertNotSymlink(location.dbPath);
+  if (!existsSync(location.dbPath)) return undefined;
+
+  const allowedTables = new Set<string>([...BASE_TABLES, ...(options.extraTables ?? [])]);
+  const allowedIndexes = new Set<string>([...BASE_INDEXES, ...(options.extraIndexes ?? [])]);
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(location.dbPath, { readOnly: true, defensive: true });
+    db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
+    db.exec("PRAGMA trusted_schema = OFF;");
+    const existingTables = inspectSchemaObjects(db, location.dbPath, allowedTables, allowedIndexes);
+    return fn(db, location.scopeKey, existingTables);
+  } catch (error) {
+    if (error instanceof StoreCorruptionError) throw error;
+    if (isCorruptionError(error)) throw new StoreCorruptionError(location.dbPath, error);
+    throw error;
+  } finally {
+    if (db) {
+      try { db.close(); } catch { /* ignore close error */ }
+    }
   }
 }
