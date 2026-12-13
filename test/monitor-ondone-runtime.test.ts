@@ -254,7 +254,12 @@ describe("monitor-ondone-runtime", () => {
     runtime.registerWorkflowWait(workflow);
     manager.fireTerminal(monitor);
 
-    expect(settleWorkflowMonitorWait).toHaveBeenCalledWith("6", workflow.workflow?.waitingMonitor, expect.any(Number));
+    expect(settleWorkflowMonitorWait).toHaveBeenCalledWith(
+      "6",
+      workflow.workflow?.waitingMonitor,
+      expect.any(Number),
+      expect.objectContaining({ status: "completed", exitCode: 0 }),
+    );
     expect(rearmWorkflow).toHaveBeenCalledWith(resumed);
     expect(wakeWorkflow).toHaveBeenCalledWith(resumed, monitor);
   });
@@ -321,6 +326,7 @@ describe("monitor-ondone-runtime", () => {
         "6",
         workflow.workflow?.waitingMonitor,
         expiresAt + offset,
+        { status: "completed", observedAt: expiresAt + offset },
       );
       expect(rearmWorkflow).not.toHaveBeenCalled();
       expect(wakeWorkflow).not.toHaveBeenCalled();

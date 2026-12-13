@@ -201,6 +201,48 @@ export interface WorkflowMonitorWait {
   attachedAt: number;
 }
 
+export type WorkflowMonitorTerminalStatus = "completed" | "stopped" | "error";
+
+export interface WorkflowMonitorTerminalObservation {
+  status: WorkflowMonitorTerminalStatus;
+  exitCode?: number;
+  signal?: string;
+  stopReason?: MonitorEntry["stopReason"];
+  observedAt?: number;
+}
+
+/**
+ * Bounded, immutable terminal receipt for a workflow-attached monitor,
+ * persisted atomically when its wait settles on SQLite storage. Never stores
+ * commands, output, credentials, or arbitrary payloads, and never grants
+ * authority or triggers transitions.
+ */
+export interface WorkflowMonitorReceipt {
+  scopeKey: string;
+  workflowId: string;
+  workflowCreatedAt: number;
+  stateId: string;
+  transitionSeq: number;
+  executionId?: string;
+  monitorId: string;
+  attachedAt: number;
+  status: WorkflowMonitorTerminalStatus;
+  exitCode?: number;
+  signal?: string;
+  stopReason?: MonitorEntry["stopReason"];
+  observedAt: number;
+}
+
+export interface WorkflowMonitorReceiptQuery {
+  workflowId: string;
+  workflowCreatedAt: number;
+  stateId: string;
+  transitionSeq: number;
+  monitorId: string;
+  attachedAt: number;
+  executionId?: string;
+}
+
 export interface WorkflowStateLoopDefinition {
   schedule: string;
   maxFires?: number;

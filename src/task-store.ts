@@ -35,6 +35,7 @@ export class TaskStore extends ReducerBackedStore<TaskEntry, TaskReducerState, T
         fromReducerState: (state) => ({ nextId: state.nextId, entries: new Map(Object.entries(state.tasksById)) }),
         serialize: (nextId, entries) => ({ nextId, tasks: Array.from(entries.values()) }),
         deserialize: (data) => ({ nextId: data.nextId, entries: new Map(data.tasks.map((t) => [t.id, t])) }),
+        normalizeEntry: (entry) => entry,
       },
       listIdOrPath,
     );

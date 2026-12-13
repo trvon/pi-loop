@@ -9,6 +9,16 @@ export interface ScopeOptions {
   cwd?: string;
 }
 
+function sanitizeSessionId(sessionId: string): string {
+  // Preserve ordinary filename-safe IDs verbatim; encode anything with path
+  // separators, traversal sequences, or our own prefix injectively so distinct
+  // session IDs can never collide onto the same backing scope or file.
+  if (/^[A-Za-z0-9._-]+$/.test(sessionId) && !sessionId.includes("..") && !sessionId.startsWith("b64-")) {
+    return sessionId;
+  }
+  return `b64-${Buffer.from(sessionId, "utf8").toString("base64url")}`;
+}
+
 export function resolveLoopStorePath(options: ScopeOptions, sessionId?: string): string | undefined {
   const cwd = options.cwd ?? process.cwd();
   const { piLoopEnv, loopScope } = options;
@@ -19,7 +29,7 @@ export function resolveLoopStorePath(options: ScopeOptions, sessionId?: string):
   if (piLoopEnv) return piLoopEnv;
   if (loopScope === "memory") return undefined;
   if (loopScope === "session" && sessionId) {
-    return join(cwd, ".pi", "loops", `loops-${sessionId}.json`);
+    return join(cwd, ".pi", "loops", `loops-${sanitizeSessionId(sessionId)}.json`);
   }
   if (loopScope === "session") return undefined;
   return join(cwd, ".pi", "loops", "loops.json");
@@ -37,7 +47,7 @@ export function resolveTaskStorePath(options: ScopeOptions, sessionId?: string):
 
   if (loopScope === "memory") return undefined;
   if (loopScope === "session" && sessionId) {
-    return join(cwd, ".pi", "tasks", `tasks-${sessionId}.json`);
+    return join(cwd, ".pi", "tasks", `tasks-${sanitizeSessionId(sessionId)}.json`);
   }
   if (loopScope === "session") return undefined;
   return join(cwd, ".pi", "tasks", "tasks.json");

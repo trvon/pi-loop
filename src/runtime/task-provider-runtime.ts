@@ -66,6 +66,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
   const nativeTaskStores = new Map<string, TaskStore>();
   let nativeToolsRegistered = false;
   let readyNotified = false;
+  let shutDown = false;
   let detectionGeneration = getSessionGeneration?.();
 
   function notifyReady(): void {
@@ -77,7 +78,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
   }
 
   function getOrCreateNativeTaskStore(): TaskStore | undefined {
-    if (tasksAvailable) return undefined;
+    if (tasksAvailable || shutDown) return undefined;
     const storePath = resolveStorePath();
     const storeKey = storePath ?? `memory:${getSessionId() ?? "unbound"}`;
     let taskStore = nativeTaskStores.get(storeKey);
@@ -98,7 +99,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
         notifyReady();
       }
     },
-    getNativeTaskStore: () => nativeTaskStore ? getOrCreateNativeTaskStore() : undefined,
+    getNativeTaskStore: () => (nativeToolsRegistered || nativeTaskStore) ? getOrCreateNativeTaskStore() : undefined,
     onNativeTaskCreated: updateWidget,
     onNativeTasksPruned: async (taskStore) => {
       updateWidget();
@@ -153,7 +154,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
       registerNativeTaskTools({
         pi,
         registerTool: options.registerTool,
-        getTaskStore: () => getOrCreateNativeTaskStore() ?? taskStore,
+        getTaskStore: () => getOrCreateNativeTaskStore() ?? new TaskStore(),
         evaluateTaskBacklog,
         getTaskOwner: () => ({
           sessionId: getSessionId() ?? "unbound",
@@ -182,12 +183,30 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
     registerNativeTools("fallback_timer");
   }, fallbackDelayMs);
 
+  pi.on("session_start", () => {
+    shutDown = false;
+  });
+
+  pi.on("session_switch" as never, () => {
+    for (const [key, store] of [...nativeTaskStores.entries()]) {
+      if (!key.startsWith("memory:")) {
+        store.dispose();
+        nativeTaskStores.delete(key);
+      }
+    }
+    nativeTaskStore = undefined;
+  });
+
   pi.on("session_shutdown", () => {
+    shutDown = true;
     clearTimeout(fallbackTimer);
+    for (const store of nativeTaskStores.values()) store.dispose();
+    nativeTaskStores.clear();
+    nativeTaskStore = undefined;
   });
 
   function summary(): TaskProviderSummary {
-    if (tasksAvailable || !nativeTaskStore) return { count: 0 };
+    if (tasksAvailable || (!nativeToolsRegistered && !nativeTaskStore)) return { count: 0 };
     const taskStore = getOrCreateNativeTaskStore();
     if (!taskStore) return { count: 0 };
     let count = 0;
@@ -211,7 +230,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
   }
 
   function listNativeTasks(): readonly TaskEntry[] {
-    if (tasksAvailable || !nativeTaskStore) return [];
+    if (tasksAvailable || (!nativeToolsRegistered && !nativeTaskStore)) return [];
     return getOrCreateNativeTaskStore()?.list() ?? [];
   }
 

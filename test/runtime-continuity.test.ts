@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MonitorManager } from "../src/monitor-manager.js";
+import { createMonitorOnDoneRuntime } from "../src/runtime/monitor-ondone-runtime.js";
 import { createNotificationRuntime } from "../src/runtime/notification-runtime.js";
 import { CronScheduler } from "../src/scheduler.js";
 import { LoopStore } from "../src/store.js";
+import type { WorkflowDefinition } from "../src/types.js";
 import { createMockPi } from "./helpers/mock-pi.js";
 import { createMockChildProcess, createSequentialSpawn } from "./helpers/mock-spawn.js";
 
@@ -226,5 +228,293 @@ describe("runtime continuity expectations and invariants", () => {
       expect(matrix).toContain(required);
     }
     expect(readFileSync(new URL("../README.md", import.meta.url), "utf8")).toContain("RUNTIME_CONTINUITY.md");
+  });
+
+  describe("workflow monitor terminal receipts (#243)", () => {
+    const workflowDef: WorkflowDefinition = {
+      version: 1,
+      initialState: "build",
+      states: {
+        build: {
+          prompt: "Run build monitor",
+          task: { subject: "Run build", description: "Execute build command" },
+          on: { ok: "done", failed: "blocked" },
+        },
+        done: { prompt: "Done", terminal: "completed" },
+        blocked: { prompt: "Blocked", terminal: "paused" },
+      },
+    };
+    const actor = { sessionId: "session-1", runtimeId: "runtime-1" };
+
+    function createAttachedWorkflow(store: LoopStore, manager: MonitorManager) {
+      const workflow = store.create({ type: "dynamic" }, "Build workflow", {
+        recurring: true,
+        workflow: workflowDef,
+        actor,
+      });
+      const monitor = manager.create("SECRET_TOKEN=xyz ./build.sh", "Build monitor");
+      const attached = store.attachWorkflowMonitor(
+        workflow.id,
+        monitor.id,
+        {
+          stateId: workflow.workflow!.currentState,
+          transitionSeq: workflow.workflow!.transitionSeq,
+          definitionRevision: workflow.workflow!.definitionRevision,
+          activeExecutionId: workflow.workflow!.activeExecution?.id,
+        },
+        actor,
+      )!;
+      return { workflow: attached, monitor };
+    }
+
+    it("recovers the exact terminal receipt after a lost completion wake and reopen with zero successor starts", async () => {
+      const dbPath = join(dir, "loops.sqlite");
+      const store = new LoopStore(dbPath);
+      const { pi, sentMessages } = createMockPi();
+      const droppedWakes: unknown[] = [];
+      // Intercept and drop the completion wake before delivery.
+      pi.sendMessage = ((message: unknown) => {
+        droppedWakes.push(message);
+      }) as typeof pi.sendMessage;
+
+      const child = createMockChildProcess({ exitCode: null, stdout: ["secret-stdout"] });
+      const spawn = vi.fn(createSequentialSpawn(child));
+      const oldManager = new MonitorManager(pi, spawn, { platform: "linux" });
+      try {
+        const workflow = store.create({ type: "dynamic" }, "Build workflow", {
+          recurring: true,
+          workflow: workflowDef,
+          actor,
+        });
+        const monitor = oldManager.create("SECRET_TOKEN=abc npm run build", "Build monitor");
+        const attached = store.attachWorkflowMonitor(
+          workflow.id,
+          monitor.id,
+          {
+            stateId: "build",
+            transitionSeq: 0,
+            definitionRevision: 1,
+            activeExecutionId: "build:0",
+          },
+          actor,
+        )!;
+        const wait = attached.workflow!.waitingMonitor!;
+
+        const onDone = createMonitorOnDoneRuntime({
+          monitorManager: oldManager,
+          getLoop: (id) => store.get(id),
+          deleteLoop: (id) => { store.delete(id); },
+          expireLoop: (id, now) => store.expireEntry(id, now) !== undefined,
+          onLoopFire: () => {},
+          isContextCurrent: () => true,
+          settleWorkflowMonitorWait: (id, expected, now, observation) =>
+            store.settleWorkflowMonitorWait(id, expected, now, observation),
+          rearmWorkflow: () => {},
+          wakeWorkflow: (entry, observed) => {
+            pi.sendMessage({
+              customType: "pi-loop-wake",
+              content: `Workflow #${entry.id} monitor #${observed?.id} finished`,
+              display: true,
+            });
+          },
+        });
+        onDone.registerWorkflowWait(attached);
+
+        // Terminal exit with known exit code 7; wake is intercepted and dropped.
+        child.emit("close", 7, null);
+        expect(oldManager.get(monitor.id)?.status).toBe("error");
+        expect(oldManager.get(monitor.id)?.exitCode).toBe(7);
+        expect(droppedWakes).toHaveLength(1);
+        expect(sentMessages).toHaveLength(0);
+        expect(store.get(workflow.id)?.workflow?.waitingMonitor).toBeUndefined();
+
+        // Dispose old manager and store, then reopen fresh instances.
+        await oldManager.shutdown();
+        store.dispose();
+
+        const reopened = new LoopStore(dbPath);
+        const freshManager = new MonitorManager(pi, spawn, { platform: "linux" });
+        try {
+          expect(freshManager.list()).toEqual([]);
+          const receipt = reopened.getWorkflowMonitorReceipt({
+            workflowId: workflow.id,
+            workflowCreatedAt: workflow.createdAt,
+            stateId: wait.stateId,
+            transitionSeq: wait.transitionSeq,
+            executionId: "build:0",
+            monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt,
+          });
+          expect(receipt).toBeDefined();
+          expect(receipt).toMatchObject({
+            scopeKey: "default",
+            workflowId: workflow.id,
+            workflowCreatedAt: workflow.createdAt,
+            stateId: "build",
+            transitionSeq: 0,
+            executionId: "build:0",
+            monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt,
+            status: "error",
+            exitCode: 7,
+          });
+          // Bounded: no command, output, credentials, or arbitrary payload stored.
+          const rawReceipt = JSON.stringify(receipt);
+          expect(rawReceipt).not.toContain("SECRET_TOKEN");
+          expect(rawReceipt).not.toContain("secret-stdout");
+          expect(rawReceipt).not.toContain("npm run build");
+
+          // Zero successor starts and no workflow transition occurred from lookup.
+          expect(spawn).toHaveBeenCalledTimes(1);
+          expect(reopened.get(workflow.id)?.workflow?.currentState).toBe("build");
+          expect(reopened.get(workflow.id)?.workflow?.transitionSeq).toBe(0);
+
+          // Wrong or omitted identity fields return undefined (unknown), never a wildcard match.
+          expect(reopened.getWorkflowMonitorReceipt({
+            workflowId: workflow.id,
+            workflowCreatedAt: workflow.createdAt + 1,
+            stateId: wait.stateId,
+            transitionSeq: wait.transitionSeq,
+            executionId: "build:0",
+            monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt,
+          })).toBeUndefined();
+          expect(reopened.getWorkflowMonitorReceipt({
+            workflowId: workflow.id,
+            workflowCreatedAt: workflow.createdAt,
+            stateId: wait.stateId,
+            transitionSeq: wait.transitionSeq,
+            executionId: "build:99",
+            monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt,
+          })).toBeUndefined();
+          expect(reopened.getWorkflowMonitorReceipt({
+            workflowId: workflow.id,
+            workflowCreatedAt: workflow.createdAt,
+            stateId: wait.stateId,
+            transitionSeq: wait.transitionSeq,
+            monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt,
+          })).toBeUndefined();
+          expect(reopened.getWorkflowMonitorReceipt({
+            workflowId: workflow.id,
+            workflowCreatedAt: workflow.createdAt,
+            stateId: wait.stateId,
+            transitionSeq: wait.transitionSeq,
+            executionId: "build:0",
+            monitorId: wait.monitorId,
+            attachedAt: wait.attachedAt + 1,
+          })).toBeUndefined();
+        } finally {
+          await freshManager.shutdown();
+          reopened.dispose();
+        }
+      } finally {
+        await oldManager.shutdown();
+        store.dispose();
+      }
+    });
+
+    it("no-drop control delivers the wake and records the matching receipt", async () => {
+      const dbPath = join(dir, "loops-control.sqlite");
+      const store = new LoopStore(dbPath);
+      const { pi, sentMessages } = createMockPi();
+      const child = createMockChildProcess({ exitCode: null });
+      const spawn = vi.fn(createSequentialSpawn(child));
+      const manager = new MonitorManager(pi, spawn, { platform: "linux" });
+      try {
+        const { workflow, monitor } = createAttachedWorkflow(store, manager);
+        const wait = workflow.workflow!.waitingMonitor!;
+        const onDone = createMonitorOnDoneRuntime({
+          monitorManager: manager,
+          getLoop: (id) => store.get(id),
+          deleteLoop: (id) => { store.delete(id); },
+          expireLoop: (id, now) => store.expireEntry(id, now) !== undefined,
+          onLoopFire: () => {},
+          isContextCurrent: () => true,
+          settleWorkflowMonitorWait: (id, expected, now, observation) =>
+            store.settleWorkflowMonitorWait(id, expected, now, observation),
+          rearmWorkflow: () => {},
+          wakeWorkflow: (entry, observed) => {
+            pi.sendMessage({
+              customType: "pi-loop-wake",
+              content: `Workflow #${entry.id} monitor #${observed?.id} finished`,
+              display: true,
+            });
+          },
+        });
+        onDone.registerWorkflowWait(workflow);
+
+        child.emit("close", 0, null);
+        expect(sentMessages).toHaveLength(1);
+        expect(store.getWorkflowMonitorReceipt({
+          workflowId: workflow.id,
+          workflowCreatedAt: workflow.createdAt,
+          stateId: wait.stateId,
+          transitionSeq: wait.transitionSeq,
+          executionId: "build:0",
+          monitorId: monitor.id,
+          attachedAt: wait.attachedAt,
+        })).toMatchObject({ status: "completed", exitCode: 0 });
+      } finally {
+        await manager.shutdown();
+        store.dispose();
+      }
+    });
+
+    it("rejects duplicate callbacks, interruption before terminal exit, and cleans up receipts on deletion", () => {
+      const dbPath = join(dir, "loops-edges.sqlite");
+      const store = new LoopStore(dbPath);
+      try {
+        const workflow = store.create({ type: "dynamic" }, "Build workflow", {
+          recurring: true,
+          workflow: workflowDef,
+          actor,
+        });
+        const attached = store.attachWorkflowMonitor(
+          workflow.id,
+          "m1",
+          { stateId: "build", transitionSeq: 0, definitionRevision: 1, activeExecutionId: "build:0" },
+          actor,
+        )!;
+        const wait = attached.workflow!.waitingMonitor!;
+
+        // Startup/shutdown clear before terminal exit produces NO receipt.
+        expect(store.clearWorkflowMonitorWaits()).toBe(1);
+        expect(store.listWorkflowMonitorReceipts()).toEqual([]);
+
+        // Re-attach and settle once with exitCode 0, then send a duplicate callback with exitCode 9.
+        const reattached = store.attachWorkflowMonitor(
+          workflow.id,
+          "m2",
+          { stateId: "build", transitionSeq: 0, definitionRevision: 1, activeExecutionId: "build:0" },
+          actor,
+        )!;
+        const wait2 = reattached.workflow!.waitingMonitor!;
+        expect(store.settleWorkflowMonitorWait(workflow.id, wait2, Date.now(), {
+          status: "completed",
+          exitCode: 0,
+        }).kind).toBe("resumed");
+        expect(store.settleWorkflowMonitorWait(workflow.id, wait2, Date.now(), {
+          status: "error",
+          exitCode: 9,
+        }).kind).toBe("stale");
+        // Wrong identity settlement also produces no receipt.
+        expect(store.settleWorkflowMonitorWait(workflow.id, wait, Date.now(), {
+          status: "error",
+          exitCode: 2,
+        }).kind).toBe("stale");
+
+        const receipts = store.listWorkflowMonitorReceipts({ workflowId: workflow.id });
+        expect(receipts).toHaveLength(1);
+        expect(receipts[0]).toMatchObject({ monitorId: "m2", status: "completed", exitCode: 0 });
+
+        // Deleting the workflow removes its receipts atomically.
+        expect(store.delete(workflow.id)).toBe(true);
+        expect(store.listWorkflowMonitorReceipts()).toEqual([]);
+      } finally {
+        store.dispose();
+      }
+    });
   });
 });

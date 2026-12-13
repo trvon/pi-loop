@@ -133,8 +133,8 @@ export default function (pi: ExtensionAPI) {
     },
     onLoopFire: (entry) => onLoopFire(entry, undefined, "monitor", entry.prompt),
     isContextCurrent: isCurrentExtensionContext,
-    settleWorkflowMonitorWait: (id, expected, now) => {
-      const settlement = store.settleWorkflowMonitorWait(id, expected, now);
+    settleWorkflowMonitorWait: (id, expected, now, observation) => {
+      const settlement = store.settleWorkflowMonitorWait(id, expected, now, observation);
       if (settlement.kind === "expired") {
         emitLoopExpired(settlement.entry, settlement.disposition, "monitor", settlement.reason);
       }
@@ -166,9 +166,9 @@ export default function (pi: ExtensionAPI) {
     const operationGeneration = sessionGeneration;
 
     const pending = await hasPendingTasks();
+    if (pending <= 0 || store !== operationStore || sessionGeneration !== operationGeneration) return false;
     const current = operationStore.get(entry.id);
-    if (pending <= 0 || store !== operationStore || sessionGeneration !== operationGeneration
-      || current?.createdAt !== entry.createdAt) return false;
+    if (current?.createdAt !== entry.createdAt) return false;
 
     debug(`loop #${entry.id} — bootstrapping existing pending tasks (${pending})`);
     onLoopFire(entry);
@@ -474,12 +474,15 @@ export default function (pi: ExtensionAPI) {
     getSessionGeneration: () => sessionGeneration,
     advanceSessionGeneration: () => ++sessionGeneration,
     recreateSessionStore: (sessionId: string) => {
+      const previous = store;
+      const isCachedMemory = Array.from(memoryLoopStores.values()).includes(previous);
       const path = resolveLoopStorePath(getScopeOptions(), sessionId);
       if (path) store = new LoopStore(path, defaultLoopExpiryMs);
       else {
         store = memoryLoopStores.get(sessionId) ?? new LoopStore(undefined, defaultLoopExpiryMs);
         memoryLoopStores.set(sessionId, store);
       }
+      if (previous !== store && !isCachedMemory) previous.dispose();
       widget.setStore(store);
       scheduler = createScheduler(store);
       triggerSystem = new TriggerSystem(pi, scheduler, store, (entry, origin) => onLoopFire(entry, undefined, origin));
@@ -515,6 +518,15 @@ export default function (pi: ExtensionAPI) {
       return orchestrationRuntime!.shutdown();
     },
     shutdownMonitors: () => monitorManager.shutdown(),
+    closeStore: () => {
+      if (!Array.from(memoryLoopStores.values()).includes(store)) {
+        store.dispose();
+        store = new LoopStore(undefined, defaultLoopExpiryMs);
+        widget.setStore(store);
+        scheduler = createScheduler(store);
+        triggerSystem = new TriggerSystem(pi, scheduler, store, (entry, origin) => onLoopFire(entry, undefined, origin));
+      }
+    },
     hasPendingTasks,
     cleanDoneTasks,
     isContextCurrent: isCurrentExtensionContext,
