@@ -39,6 +39,8 @@ export interface ReducerBackedStoreConfig<TEntry extends { id: string }, TState,
   storageMode?: FileStorageMode;
   /** Optional hook to register additional tables when running on SQLite. */
   onInitSqliteSchema?: (db: DatabaseSync) => void;
+  /** Optional hook to clean up side-table rows when an empty scope is deleted. */
+  onDeleteSqliteScope?: (db: DatabaseSync, scopeKey: string) => void;
 }
 
 /**
@@ -93,6 +95,7 @@ export abstract class ReducerBackedStore<
               deserialize: config.deserialize,
             },
             onInitSchema: config.onInitSqliteSchema,
+            onDeleteScope: config.onDeleteSqliteScope,
           })
         : new JsonFileStorageBackend<TEntry, TData>(filePath, {
             serialize: config.serialize,

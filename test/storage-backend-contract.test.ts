@@ -5,6 +5,7 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AnyReducerEffect } from "../src/coordinator.js";
 import { ReducerBackedStore, StoreCorruptionError } from "../src/reducer-backed-store.js";
+import { resolveLoopStorePath, resolveTaskStorePath } from "../src/runtime/scope.js";
 import { resolveSqliteLocation } from "../src/sqlite-storage-backend.js";
 import type { FileStorageMode } from "../src/storage-backend.js";
 import { LoopStore } from "../src/store.js";
@@ -327,5 +328,55 @@ describe("SQLite backend specifics", () => {
       }),
       { numRuns: 40 },
     );
+  });
+
+  it("does not resurrect legacy JSON entries after deleteFileIfEmpty", () => {
+    const jsonPath = join(dir, "loops-no-resurrect.json");
+    writeFileSync(jsonPath, JSON.stringify({ nextId: 2, items: [{ id: "1", value: 7, status: "active" }] }));
+
+    const store = track(new ContractStore(jsonPath, "sqlite"));
+    expect(store.list()).toHaveLength(1);
+    expect(store.remove("1")).toBe(true);
+    expect(store.deleteFileIfEmpty()).toBe(true);
+
+    expect(store.list()).toEqual([]);
+    const reopened = track(new ContractStore(jsonPath, "sqlite"));
+    expect(reopened.list()).toEqual([]);
+  });
+
+  it("clears peer in-memory cache when another connection calls deleteFileIfEmpty", () => {
+    const path = join(dir, "loops-peer-empty.json");
+    const a = track(new ContractStore(path, "sqlite"));
+    const b = track(new ContractStore(path, "sqlite"));
+
+    a.create(11);
+    expect(b.list()).toEqual([{ id: "1", value: 11, status: "active" }]);
+
+    expect(a.remove("1")).toBe(true);
+    expect(a.deleteFileIfEmpty()).toBe(true);
+
+    expect(b.list()).toEqual([]);
+    expect(b.get("1")).toBeUndefined();
+  });
+
+  it("validates legacy JSON nextId and falls back to .prev or throws StoreCorruptionError", () => {
+    const badPath = join(dir, "loops-bad-nextid.json");
+    writeFileSync(badPath, JSON.stringify({ nextId: null, items: [] }));
+    expect(() => new ContractStore(badPath, "sqlite")).toThrow(StoreCorruptionError);
+
+    const recoverPath = join(dir, "loops-recover-nextid.json");
+    writeFileSync(recoverPath, JSON.stringify({ nextId: 0, items: [] }));
+    writeFileSync(`${recoverPath}.prev`, JSON.stringify({ nextId: 2, items: [{ id: "1", value: 55, status: "active" }] }));
+    const recovered = track(new ContractStore(recoverPath, "sqlite"));
+    expect(recovered.list()).toEqual([{ id: "1", value: 55, status: "active" }]);
+  });
+
+  it("sanitizes path traversal characters in sessionId for loop and task store paths", () => {
+    const loopPath = resolveLoopStorePath({ loopScope: "session", cwd: dir }, "../../escape/sess")!;
+    const taskPath = resolveTaskStorePath({ loopScope: "session", cwd: dir }, "../../escape/sess")!;
+    expect(loopPath.startsWith(join(dir, ".pi", "loops"))).toBe(true);
+    expect(taskPath.startsWith(join(dir, ".pi", "tasks"))).toBe(true);
+    expect(resolveSqliteLocation(loopPath).dbPath).toBe(join(dir, ".pi", "loops", "loops.sqlite"));
+    expect(resolveSqliteLocation(taskPath).dbPath).toBe(join(dir, ".pi", "tasks", "tasks.sqlite"));
   });
 });

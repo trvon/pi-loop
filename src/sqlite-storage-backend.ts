@@ -113,6 +113,7 @@ function extractUpdatedAt(entry: unknown, fallback: number): number {
 export interface SqliteStorageOptions<TEntry, TData> {
   codec: SqliteStorageCodec<TEntry, TData>;
   onInitSchema?: (db: DatabaseSync) => void;
+  onDeleteScope?: (db: DatabaseSync, scopeKey: string) => void;
 }
 
 export class SqliteStorageBackend<TEntry extends { id: string }, TData> implements StorageBackend<TEntry> {
@@ -123,6 +124,7 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
 
   private readonly db: DatabaseSync;
   private readonly codec: SqliteStorageCodec<TEntry, TData>;
+  private readonly onDeleteScope?: (db: DatabaseSync, scopeKey: string) => void;
   private lastDataVersion: number | undefined;
   private hasLoaded = false;
   private closed = false;
@@ -134,6 +136,7 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     this.scopeKey = location.scopeKey;
     this.legacyJsonPath = location.legacyJsonPath;
     this.codec = options.codec;
+    this.onDeleteScope = options.onDeleteScope;
 
     let db: DatabaseSync | undefined;
     try {
@@ -152,6 +155,11 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
           next_id INTEGER NOT NULL,
           imported_from TEXT,
           updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS legacy_imports (
+          scope_key TEXT PRIMARY KEY,
+          source_path TEXT NOT NULL,
+          imported_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS entries (
           scope_key TEXT NOT NULL,
@@ -191,7 +199,11 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     const raw = readFileSync(jsonPath, "utf-8");
     try {
       const data: TData = JSON.parse(raw);
-      return this.codec.deserialize(data);
+      const snapshot = this.codec.deserialize(data);
+      if (!Number.isSafeInteger(snapshot.nextId) || snapshot.nextId < 1) {
+        throw new Error(`Invalid legacy nextId: ${String(snapshot.nextId)}`);
+      }
+      return snapshot;
     } catch (error) {
       throw new StoreCorruptionError(jsonPath, error);
     }
@@ -240,16 +252,25 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     }
   }
 
+  private hasCompletedLegacyImport(): boolean {
+    const imported = this.db.prepare("SELECT 1 FROM legacy_imports WHERE scope_key = ?").get(this.scopeKey);
+    if (imported) return true;
+    const scope = this.db.prepare("SELECT 1 FROM scopes WHERE scope_key = ?").get(this.scopeKey);
+    return Boolean(scope);
+  }
+
   private importLegacyJsonIfNeeded(inTransaction: boolean): void {
     if (!this.legacyJsonPath || !existsSync(this.legacyJsonPath)) return;
-    const existing = this.db.prepare("SELECT 1 FROM scopes WHERE scope_key = ?").get(this.scopeKey);
-    if (existing) return;
+    if (this.hasCompletedLegacyImport()) return;
 
     const runImport = () => {
-      const recheck = this.db.prepare("SELECT 1 FROM scopes WHERE scope_key = ?").get(this.scopeKey);
-      if (recheck || !this.legacyJsonPath || !existsSync(this.legacyJsonPath)) return;
+      if (this.hasCompletedLegacyImport() || !this.legacyJsonPath || !existsSync(this.legacyJsonPath)) return;
       const snapshot = this.loadLegacyJsonSnapshot(this.legacyJsonPath);
       this.writeScopeUnlocked(snapshot, this.legacyJsonPath);
+      this.db.prepare(`
+        INSERT OR IGNORE INTO legacy_imports (scope_key, source_path, imported_at)
+        VALUES (?, ?, ?)
+      `).run(this.scopeKey, this.legacyJsonPath, Date.now());
     };
 
     if (inTransaction) {
@@ -266,11 +287,11 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     }
   }
 
-  private readScopeUnlocked(): StorageSnapshot<TEntry> | undefined {
+  private readScopeUnlocked(): StorageSnapshot<TEntry> {
     const scopeRow = this.db.prepare("SELECT next_id FROM scopes WHERE scope_key = ?").get(this.scopeKey) as
       | { next_id: number }
       | undefined;
-    if (!scopeRow) return undefined;
+    if (!scopeRow) return { nextId: 1, entries: new Map() };
 
     const entryRows = this.db.prepare("SELECT payload FROM entries WHERE scope_key = ?").all(this.scopeKey) as Array<{
       payload: string;
@@ -282,7 +303,7 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
         parsedEntries.set(entry.id, entry);
       }
       // Run through the store's codec deserialize so domain normalizers and
-      // structural validators apply identically on JSON and SQLite.
+      // structural validators apply identically on SQLite reads.
       const serialized = this.codec.serialize(Number(scopeRow.next_id), parsedEntries);
       return this.codec.deserialize(serialized);
     } catch (error) {
@@ -297,10 +318,19 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     if (!force && this.hasLoaded && dataVersion === this.lastDataVersion) {
       return undefined;
     }
-    const snapshot = this.readScopeUnlocked();
-    this.lastDataVersion = dataVersion;
-    this.hasLoaded = true;
-    return snapshot;
+    // Hold a single read transaction so scopes and entries come from one WAL snapshot.
+    this.db.exec("BEGIN;");
+    try {
+      const snapshot = this.readScopeUnlocked();
+      const snapshotVersion = this.readDataVersion();
+      this.db.exec("COMMIT;");
+      this.lastDataVersion = snapshotVersion;
+      this.hasLoaded = true;
+      return snapshot;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw error;
+    }
   }
 
   withTransaction<T>(
@@ -328,10 +358,13 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
         this.hasLoaded = true;
       } else {
         this.db.exec("ROLLBACK;");
+        this.lastDataVersion = this.readDataVersion();
+        this.hasLoaded = true;
       }
       return outcome.result;
     } catch (error) {
       try { this.db.exec("ROLLBACK;"); } catch { /* already rolled back */ }
+      this.hasLoaded = false;
       throw error;
     } finally {
       txDbRegistry.delete(tx);
@@ -347,6 +380,23 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
     return fn(this.db, this.scopeKey);
   }
 
+  /**
+   * Run a standalone write transaction on side tables without rewriting
+   * `scopes` or `entries`.
+   */
+  withWriteConnection<T>(fn: (db: DatabaseSync, scopeKey: string) => T): T {
+    this.ensureOpen();
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const result = fn(this.db, this.scopeKey);
+      this.db.exec("COMMIT;");
+      return result;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* already rolled back */ }
+      throw error;
+    }
+  }
+
   deleteIfEmpty(isEmpty: boolean): boolean {
     if (!isEmpty) return false;
     this.ensureOpen();
@@ -359,6 +409,15 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
         this.db.exec("ROLLBACK;");
         return false;
       }
+      // Record legacy import marker before removing scopes so an untouched
+      // legacy JSON file can never resurrect deleted entries on reopen.
+      if (this.legacyJsonPath) {
+        this.db.prepare(`
+          INSERT OR IGNORE INTO legacy_imports (scope_key, source_path, imported_at)
+          VALUES (?, ?, ?)
+        `).run(this.scopeKey, this.legacyJsonPath, Date.now());
+      }
+      this.onDeleteScope?.(this.db, this.scopeKey);
       const changes = this.db.prepare("DELETE FROM scopes WHERE scope_key = ?").run(this.scopeKey);
       this.db.exec("COMMIT;");
       this.lastDataVersion = this.readDataVersion();
@@ -366,6 +425,7 @@ export class SqliteStorageBackend<TEntry extends { id: string }, TData> implemen
       return Number(changes.changes) > 0;
     } catch (error) {
       try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      this.hasLoaded = false;
       throw error;
     }
   }
