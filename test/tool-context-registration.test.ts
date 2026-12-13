@@ -106,4 +106,22 @@ describe("compact registration metadata invariants", () => {
     const handler = mock.extensionHandlers.get("before_agent_start")![0]!;
     expect(await handler({ systemPrompt: "Existing prompt" }, {})).toEqual({ systemPrompt: `Existing prompt\n\n${COMPACT_GUIDE}` });
   });
+
+  it("falls back to registered contracts in LoopHelp when an older host omits getActiveTools", async () => {
+    const mock = createMockPi();
+    const legacyPi = { ...mock.pi, getActiveTools: undefined } as unknown as typeof mock.pi;
+    const register = createToolContextRegistration(legacyPi, "compact");
+    register({
+      name: "LoopCreate",
+      label: "LoopCreate",
+      description: "Full LoopCreate description",
+      parameters: Type.Object({}),
+      async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; },
+    });
+    const help = mock.toolMap.get("LoopHelp")!;
+    const index = await help.execute!("help-1", {});
+    expect(JSON.parse(index.content[0].text).tools).toEqual(["LoopCreate"]);
+    const detail = await help.execute!("help-2", { tool: "LoopCreate" });
+    expect(JSON.parse(detail.content[0].text).description).toBe("Full LoopCreate description");
+  });
 });

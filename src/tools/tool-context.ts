@@ -89,7 +89,7 @@ export function createToolContextRegistration(pi: ExtensionAPI, profile = proces
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     parameters: Type.Object({ tool: Type.Optional(Type.String({ maxLength: 64 })) }),
     async execute(_id, { tool }) {
-      const active = new Set(pi.getActiveTools());
+      const active = new Set(typeof pi.getActiveTools === "function" ? pi.getActiveTools() : contracts.keys());
       if (tool !== undefined) {
         const contract = active.has(tool) ? contracts.get(tool) : undefined;
         if (!contract) return textResult("No active pi-loop-owned contract. Use LoopHelp({}) for the available index.", {
