@@ -557,6 +557,7 @@ describe("SQLite backend specifics", () => {
       onInitSchema: (db) => {
         db.exec("CREATE TABLE IF NOT EXISTS side_notes (scope_key TEXT NOT NULL, note TEXT NOT NULL)");
       },
+      extraTables: ["side_notes"],
     });
     try {
       backend.withTransaction((_snap, tx) => {
