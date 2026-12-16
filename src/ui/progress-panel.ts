@@ -282,9 +282,10 @@ function taskLines(
     for (const wf of workflows) {
       if (wf.workflow?.parentTaskId !== task.id) continue;
       nestedWorkflows.add(wf.id);
-      for (const line of workflowLines(wf, now, loops, nestedSwarms)) {
-        lines.push([seg("    "), ...line]);
-      }
+      const wfRows = workflowLines(wf, now, loops, nestedSwarms);
+      wfRows.forEach((line, index) => {
+        lines.push([seg(index === 0 ? "  └ " : "  ", "dim"), ...line]);
+      });
     }
   }
   if (ordered.length > MAX_TASK_ROWS) lines.push([seg(`  … ${ordered.length - MAX_TASK_ROWS} more`, "dim")]);

@@ -150,6 +150,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
       registerTasksCommand({
         pi,
         getNativeTaskStore: getOrCreateNativeTaskStore,
+        getWorkflows: options.getWorkflows,
         evaluateTaskBacklog,
         updateWidget,
       });

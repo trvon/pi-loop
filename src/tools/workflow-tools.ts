@@ -577,13 +577,17 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
       updateWidget();
       if (result.terminal === "completed") {
         const transition = `${entry.workflow?.lastTransition?.from ?? "?"} → ${entry.workflow?.currentState ?? "?"}`;
+        const parentLine = entry.workflow?.parentTaskId
+          ? [`Next: close parent Task #${entry.workflow.parentTaskId} with TaskUpdate when ready.`]
+          : [];
         return textResult(
-          [`Workflow #${entry.id} completed and deleted`, `Final transition: ${transition}`, ...checkLines].join("\n"),
+          [`Workflow #${entry.id} completed and deleted`, `Final transition: ${transition}`, ...checkLines, ...parentLine].join("\n"),
           workflowDisplayDetails({
             entry,
             action: "transition",
             tone: "success",
             summary: `Workflow #${entry.id} completed · ${transition}`,
+            extra: parentLine,
           }),
         );
       }
