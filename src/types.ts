@@ -414,6 +414,8 @@ export interface WorkflowRunState {
   executionHistory?: WorkflowExecutionRecord[];
   waitingMonitor?: WorkflowMonitorWait;
   lastTransition?: WorkflowTransitionRecord;
+  /** Display/tree link to the parent task this workflow expands; never consulted for workflow lease or transition authority. */
+  parentTaskId?: string;
 }
 
 export interface LoopJournal {

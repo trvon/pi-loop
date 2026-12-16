@@ -3,6 +3,7 @@ import { registerTasksCommand } from "../commands/tasks-command.js";
 import { TaskStore } from "../task-store.js";
 import type { TaskEntry } from "../task-types.js";
 import { registerNativeTaskTools } from "../tools/native-task-tools.js";
+import type { LoopEntry } from "../types.js";
 import { registerNativeTaskRpc } from "./native-task-rpc.js";
 import type { TaskBacklogResult } from "./task-mutations.js";
 import { createTaskRuntimeBridge } from "./task-rpc.js";
@@ -21,6 +22,7 @@ export interface TaskProviderRuntimeOptions {
   evaluateTaskBacklog: (taskStore: TaskStore, pendingCount: number) => Promise<TaskBacklogResult>;
   onReady?: (detectionGeneration?: number) => Promise<void> | void;
   getSessionGeneration?: () => number;
+  getWorkflows?: () => readonly LoopEntry[];
   updateWidget: () => void;
   isStaleExtensionContextError: (error: unknown) => boolean;
   debug?: (...args: unknown[]) => void;
@@ -155,6 +157,7 @@ export function createTaskProviderRuntime(options: TaskProviderRuntimeOptions): 
         pi,
         registerTool: options.registerTool,
         getTaskStore: () => getOrCreateNativeTaskStore() ?? new TaskStore(),
+        getWorkflows: options.getWorkflows,
         evaluateTaskBacklog,
         getTaskOwner: () => ({
           sessionId: getSessionId() ?? "unbound",

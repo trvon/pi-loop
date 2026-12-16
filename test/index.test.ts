@@ -1151,13 +1151,13 @@ describe("native task fallback", () => {
     await Promise.resolve();
 
     const taskCreate = toolMap.get("TaskCreate") as any;
-    expect(taskCreate.description).toContain("independently completable task");
+    expect(taskCreate.description).toContain("parent for deeper workflow phases");
     expect(taskCreate.description).not.toContain("metadata");
     expect(taskCreate.promptGuidelines.join("\n")).toContain(
-      "Use multiple TaskCreate calls only for independently completable backlog items",
+      "Use TaskCreate to track work items and independently completable backlog items",
     );
     expect(taskCreate.promptGuidelines.join("\n")).toContain(
-      "use WorkflowCreate instead—even when the user calls them tasks",
+      "attach WorkflowCreate(taskId) under it",
     );
     expect(taskCreate.promptGuidelines.join("\n")).toContain(
       "do not add loops or autonomous processing unless requested",

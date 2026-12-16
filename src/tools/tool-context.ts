@@ -7,7 +7,7 @@ const DESCRIPTIONS = new Map<string, string>([
   ["LoopList", "Inspect loops/workflows, current work, revisions and leases."],
   ["LoopUpdate", "Persist/continue an unphased goal; finish only when done."],
   ["LoopDelete", "Cancel or pause a loop; not routine iteration completion."],
-  ["WorkflowCreate", "Create ordered/branching/rework goals with embedded workflow work."],
+  ["WorkflowCreate", "Create ordered/branching/rework goals (optional taskId parent) with embedded work."],
   ["WorkflowClaim", "Claim/renew current workflow work; no bearer token."],
   ["WorkflowRevise", "Revise workflow via typed CAS; reissue stale active work."],
   ["WorkflowTransition", "Advance owned workflow work; paused terminal outcomes need typed blocker admission."],
@@ -17,7 +17,7 @@ const DESCRIPTIONS = new Map<string, string>([
   ["MonitorList", "Inspect process-local monitors and buffered output."],
   ["MonitorUpdate", "Record structured progress for a running monitor."],
   ["MonitorStop", "Stop a running monitor."],
-  ["TaskCreate", "Create independent backlog items; no autonomous worker."],
+  ["TaskCreate", "Create top-level work/backlog items; no autonomous worker."],
   ["TaskList", "List standalone tasks, not workflow work."],
   ["TaskGet", "Read full standalone task context."],
   ["TaskClaim", "Claim/renew standalone work; keep returned claimId."],
@@ -27,7 +27,7 @@ const DESCRIPTIONS = new Map<string, string>([
 ]);
 
 export const COMPACT_GUIDE = `pi-loop compact:
-Choose WorkflowCreate for one goal with ordered phases/outcomes/rework/handoff; TaskCreate for independent backlog; LoopCreate for recurring/event wakes or unphased self-paced work. Backlog-only requests do not authorize workers.
+Use TaskCreate to track work items/backlogs; attach WorkflowCreate(taskId) when a task needs ordered phases/outcomes/rework/handoff; LoopCreate for recurring/event wakes or unphased self-paced work. Backlog-only requests do not authorize workers.
 Read LoopHelp({tool:"Name"}) before unfamiliar mutations; LoopHelp({}) indexes active owned tools. In native code mode use tools.LoopHelp(...). Help never executes or activates work.
 Claim standalone work with TaskClaim; retain claimId for heartbeat/completion. Unowned workflow work requires WorkflowClaim; workflow leases have no bearer token. Never pass claimId to workflow tools.
 Persist unfinished progress in TaskUpdate/LoopUpdate; workflow plans/phases in WorkflowRevise/WorkflowTransition. Continue while actionable; LoopDelete only for cancellation or a satisfied stop condition.

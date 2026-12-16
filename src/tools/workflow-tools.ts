@@ -49,6 +49,7 @@ interface WorkflowStoreLike {
     expiresIn?: string;
     dynamic?: Partial<NonNullable<LoopEntry["dynamic"]>>;
     workflow?: WorkflowDefinition;
+    parentTaskId?: string;
     actor?: WorkflowRuntimeActor;
   }): LoopEntry;
   pause(id: string): LoopEntry | undefined;
@@ -104,6 +105,8 @@ export interface WorkflowToolsOptions {
   getAdmissionProviders: () => WorkflowAdmissionProvider[];
   /** Runs per-outcome workflow checks in the session cwd. */
   runVerify?: (command: string) => Promise<OrchestrationVerification>;
+  /** Single active claimed native task ID for implicit task→workflow tree linking; display-only. */
+  resolveActiveTaskId?: () => string | undefined;
   updateWidget: () => void;
   onDynamicLoopActivated?: (entry: LoopEntry) => void;
 }
@@ -176,7 +179,7 @@ export function formatWorkflowSummary(entry: LoopEntry, heading: string, failure
   const availability = getWorkflowOutcomeAvailability(workflow);
   const attempt = workflow.attemptsByState[workflow.currentState] ?? 1;
   const attemptLabel = state?.maxAttempts ? `${attempt}/${state.maxAttempts}` : String(attempt);
-  let message = `${heading}\nGoal: ${entry.prompt}\n${workflowTimingSummaryLine(entry, now)}\nDefinition revision: ${workflow.definitionRevision ?? 1}\nCurrent state: ${workflow.currentState}\nTransition sequence: ${workflow.transitionSeq}\nAttempt: ${attemptLabel}`;
+  let message = `${heading}\nGoal: ${entry.prompt}${workflow.parentTaskId ? `\nParent task: #${workflow.parentTaskId}` : ""}\n${workflowTimingSummaryLine(entry, now)}\nDefinition revision: ${workflow.definitionRevision ?? 1}\nCurrent state: ${workflow.currentState}\nTransition sequence: ${workflow.transitionSeq}\nAttempt: ${attemptLabel}`;
   const graphWarnings = formatWorkflowGraphWarnings(workflow);
   if (graphWarnings.length) message += `\n${graphWarnings.join("\n")}`;
   if (entry.pause) message += `\nPause cause: ${entry.pause.kind}${entry.pause.reason ? ` — ${entry.pause.reason}` : ""}`;
@@ -241,6 +244,7 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
     getSessionGeneration,
     getAdmissionProviders,
     runVerify,
+    resolveActiveTaskId,
     updateWidget,
     onDynamicLoopActivated,
   } = options;
@@ -252,14 +256,15 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
     renderResult: renderToolResult,
     description: "Create a durable named-state controller for one goal. Definition: {version:1,initialState,states:{id:{prompt,on,task?:{subject,description},maxAttempts?,loop?,terminal?}}}. State work is embedded atomically; terminal is completed or paused.",
     promptGuidelines: [
-      "Use WorkflowCreate instead of TaskCreate when one goal has ordered phases, conditional outcomes, rework, or durable handoff—even if the user calls the phases tasks.",
-      "Embed task work; every self-loop needs maxAttempts. Workflow work never uses TaskClaim/TaskUpdate.",
+      "Use WorkflowCreate when a goal or parent task needs ordered phases, conditional outcomes, rework, or durable handoff; pass taskId to nest it under a task.",
+      "Embed phase work in the workflow; every self-loop needs maxAttempts. Workflow phases settle via WorkflowTransition, not TaskClaim/TaskUpdate.",
       "Persist in the correct owner: TaskUpdate for unfinished standalone tasks, LoopUpdate for dynamic loops, and WorkflowRevise or WorkflowTransition for workflow plan changes or completed phases.",
       "Prefer MonitorCreate(workflowId) over cron polling for CI/waits; on cadenced states, omit pending self-loops and end the turn while pending.",
     ],
     parameters: Type.Object({
       goal: Type.String({ description: "Overall workflow goal" }),
       definition: Type.String({ description: "Workflow definition JSON; see the tool description for the schema" }),
+      taskId: Type.Optional(Type.String({ description: "Parent task ID" })),
       maxFires: Type.Optional(Type.Integer({ description: "Maximum workflow wakes before automatic expiry (default: 30)", default: 30, minimum: 1 })),
       expiresIn: Type.Optional(Type.String({ description: "Lifetime for this new workflow, e.g. 12h or 14d; overrides PI_LOOP_EXPIRES_IN" })),
     }),
@@ -279,6 +284,7 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
           kind: "workflow", action: "create", tone: "error", summary: "Workflow runtime unavailable", expanded: [message],
         });
       }
+      const parentTaskId = params.taskId?.trim() || resolveActiveTaskId?.();
       const store = getStore();
       let entry: LoopEntry;
       try {
@@ -288,6 +294,7 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
           expiresIn: params.expiresIn,
           dynamic: { goal: params.goal, state: parsed.definition.initialState, iteration: 0 },
           workflow: parsed.definition,
+          parentTaskId,
           actor,
         });
       } catch (error) {
@@ -365,7 +372,7 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
     description: "Revise a workflow through typed CAS changes; reissue_state safely replaces active instructions.",
     promptGuidelines: [
       "Non-task WorkflowRevise needs no claim. Pass exact CAS; use WorkflowClaim only for unowned/expired task work.",
-      "For stale current work use reissue_state; it histories old execution and wakes fresh work. For prerequisites use add_state + redirect_transition. Never park under ignored instructions. Never create standalone tasks.",
+      "For stale current work use reissue_state; it histories old execution and wakes fresh work. For prerequisites use add_state + redirect_transition. Never park under ignored instructions. Keep phase revisions inside the workflow instead of splitting phases into flat tasks.",
     ],
     parameters: Type.Object({
       id: Type.String({ description: "Workflow loop ID" }),

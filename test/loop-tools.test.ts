@@ -922,7 +922,7 @@ describe("Workflow tools", () => {
     expect(JSON.stringify(revise.parameters.properties.changes)).toContain("reissue_state");
     expect(revise.promptGuidelines.join("\n")).toContain("Non-task WorkflowRevise needs no claim");
     expect(revise.promptGuidelines.join("\n")).toContain("use WorkflowClaim only for unowned/expired task work");
-    expect(revise.promptGuidelines.join("\n")).toContain("Never create standalone tasks");
+    expect(revise.promptGuidelines.join("\n")).toContain("Keep phase revisions inside the workflow");
     expect(revise.promptGuidelines.join("\n")).toContain("Never park under ignored instructions");
   });
 
