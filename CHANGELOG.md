@@ -6,6 +6,14 @@
 
 * **tasks:** register the native task tools at `session_start` instead of six seconds after startup. A prompt sent inside that window used to go out with the pre-registration tool set, and the next request carried four more tools plus their prompt guidelines, so the request prefix changed once per session and every provider-side prompt cache missed (a full ~22k-token re-prefill on llama-server). The timer stays as a backstop and an external `pi-tasks` that answered the startup ping still wins.
 
+## [0.8.7](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.6...pi-loop-v0.8.7) (2026-12-16)
+
+
+### Features
+
+* link workflows under parent tasks as a tree and recognize pi-recurse job events ([d58b8ab](https://github.com/trvon/pi-loop/commit/d58b8ab7d1a6c8e9cbdfc410574cb9d9bcae6e4a))
+* link workflows under parent tasks as a tree and recognize pi-recurse job events ([adfad8f](https://github.com/trvon/pi-loop/commit/adfad8fdb05befff20374b149151ae60791cc216))
+
 ## [0.8.6](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.5...pi-loop-v0.8.6) (2026-12-13)
 
 
