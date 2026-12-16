@@ -123,6 +123,7 @@ export function createWorkflowRun(
   definition: WorkflowDefinition,
   at: number,
   actor?: WorkflowRuntimeActor,
+  parentTaskId?: string,
 ): WorkflowRunState {
   const initial = definition.states[definition.initialState];
   return {
@@ -137,6 +138,7 @@ export function createWorkflowRun(
     activeExecution: initial?.task
       ? activateExecution({ stateId: definition.initialState, transitionSeq: 0, task: initial.task, at, actor })
       : undefined,
+    ...(parentTaskId ? { parentTaskId } : {}),
   };
 }
 

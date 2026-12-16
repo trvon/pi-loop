@@ -37,6 +37,7 @@ export type LoopReducerEvent =
       maxFires?: number;
       dynamic?: Partial<DynamicLoopState>;
       workflow?: WorkflowDefinition;
+      parentTaskId?: string;
       actor?: WorkflowRuntimeActor;
       orchestration?: { definition: OrchestrationDefinitionInput; owner: OrchestrationActor };
       expiresAt: number;
@@ -246,7 +247,7 @@ export function reduceLoopState(state: LoopReducerState, event: LoopReducerEvent
               : {}),
           }
         : undefined,
-      workflow: event.payload.workflow ? createWorkflowRun(event.payload.workflow, event.at, event.payload.actor) : undefined,
+      workflow: event.payload.workflow ? createWorkflowRun(event.payload.workflow, event.at, event.payload.actor, event.payload.parentTaskId) : undefined,
       orchestration: event.payload.orchestration
         ? createOrchestrationState(event.payload.orchestration.definition, event.payload.orchestration.owner, event.at)
         : undefined,

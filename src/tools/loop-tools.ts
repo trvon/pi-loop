@@ -134,6 +134,11 @@ const KNOWN_EVENT_SOURCES = new Set([
   "subagents:failed",
   "subagent:async-started",
   "subagent:async-complete",
+  "rlm:job:started",
+  "rlm:job:done",
+  "rlm:job:failed",
+  "rlm:job:cancelled",
+  "rlm:jobs:idle",
 ]);
 
 function normalizeIntervalTrigger(input: string): string | undefined {

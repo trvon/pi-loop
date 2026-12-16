@@ -188,6 +188,7 @@ export function createNotificationRuntime(options: NotificationRuntimeOptions): 
       const lines = [
         `[pi-loop] Loop #${loopId} fired (workflow).${constraint}`,
         `Goal: ${data.prompt || data.workflow.definition.initialState}`,
+        ...(data.workflow.parentTaskId ? [`Parent task: #${data.workflow.parentTaskId}`] : []),
         `Definition revision: ${data.workflow.definitionRevision ?? 1}`,
         `State: ${data.workflow.currentState}`,
         `Transition sequence: ${data.workflow.transitionSeq}`,

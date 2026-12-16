@@ -12,6 +12,7 @@ import {
 } from "../runtime/task-mutations.js";
 import { TaskStore } from "../task-store.js";
 import type { TaskStatus } from "../task-types.js";
+import type { LoopEntry } from "../types.js";
 import { taskCardPreview } from "../ui/progress-panel.js";
 import { renderToolCall, renderToolResult, toolArg } from "../ui/tool-renderer.js";
 import { displayRows, textResult } from "./tool-result.js";
@@ -20,6 +21,8 @@ export interface NativeTaskToolsOptions {
   pi: ExtensionAPI;
   registerTool?: ExtensionAPI["registerTool"];
   getTaskStore: () => TaskStore;
+  /** Read-only workflow snapshot for tree display under parent tasks; never mutates LoopStore. */
+  getWorkflows?: () => readonly LoopEntry[];
   evaluateTaskBacklog: (taskStore: TaskStore, pendingCount: number) => Promise<TaskBacklogResult>;
   getTaskOwner: () => { sessionId: string; runtimeId: string };
   updateWidget: () => void;
@@ -33,7 +36,7 @@ function backlogSuffix(backlog: TaskBacklogResult): string {
 
 export function registerNativeTaskTools(options: NativeTaskToolsOptions): void {
   const registerTool: ExtensionAPI["registerTool"] = options.registerTool ?? (definition => options.pi.registerTool(definition));
-  const { pi, getTaskStore, evaluateTaskBacklog, getTaskOwner, updateWidget } = options;
+  const { pi, getTaskStore, getWorkflows, evaluateTaskBacklog, getTaskOwner, updateWidget } = options;
   const mutationContext = (): TaskMutationContext => ({
     pi,
     taskStore: getTaskStore(),
@@ -46,9 +49,9 @@ export function registerNativeTaskTools(options: NativeTaskToolsOptions): void {
     label: "TaskCreate",
     renderCall: renderToolCall("Task", (args) => `create · ${String(toolArg(args, "subject") ?? "task").slice(0, 56)}`),
     renderResult: renderToolResult,
-    description: "Create an independently completable task across turns for a flat or manually assigned backlog. Creating tasks does not start autonomous work. Use subject and description only.",
+    description: "Create a task to track work across turns (leaf item or parent for deeper workflow phases). Creating tasks does not start autonomous work. Use subject and description only.",
     promptGuidelines: [
-      "Use multiple TaskCreate calls only for independently completable backlog items; for one goal's phases/rework/handoff, use WorkflowCreate instead—even when the user calls them tasks.",
+      "Use TaskCreate to track work items and independently completable backlog items; when a task needs deeper ordered phases/rework/handoff, attach WorkflowCreate(taskId) under it instead of chaining flat tasks.",
       "For backlog-only requests, do not add loops or autonomous processing unless requested; use LoopCreate taskBacklog=true only when asked.",
       "Use short subjects; record goal state, artifact, done condition, dependencies, and next task in description.",
     ],
@@ -97,15 +100,27 @@ export function registerNativeTaskTools(options: NativeTaskToolsOptions): void {
         completed: 0,
         closed: 0,
       };
+      const workflowsByTask = new Map<string, LoopEntry[]>();
+      for (const loop of getWorkflows?.() ?? []) {
+        const parentId = loop.workflow?.parentTaskId;
+        if (!parentId || !loop.workflow) continue;
+        const list = workflowsByTask.get(parentId) ?? [];
+        list.push(loop);
+        workflowsByTask.set(parentId, list);
+      }
       for (const t of tasks) {
         statuses[t.status]++;
         const icon = t.status === "completed" ? "ok" : t.status === "closed" ? "x" : t.status === "in_progress" ? ">" : "*";
         const row = `${icon} #${t.id} [${t.status}] ${t.subject.slice(0, 80)}`;
+        const children = (workflowsByTask.get(t.id) ?? []).map(
+          (wf) => `    ↳ workflow #${wf.id} [${wf.status} · ${wf.workflow!.currentState}] ${wf.prompt.slice(0, 60)}`,
+        );
         const context = [
           t.description ? `    ${t.description.slice(0, 120)}` : undefined,
           t.claim
             ? `    claim ${t.claim.claimId} · owner ${t.claim.ownerSessionId}/${t.claim.ownerRuntimeId} · expires ${new Date(t.claim.leaseExpiresAt).toISOString()}`
             : undefined,
+          ...children,
         ].filter((line): line is string => line !== undefined);
         lines.push(row, ...context);
         expanded.push(row, ...context);

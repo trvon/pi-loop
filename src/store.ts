@@ -230,7 +230,7 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
     );
   }
 
-  create(trigger: Trigger, prompt: string, opts: { recurring: boolean; autoTask?: boolean; taskBacklog?: boolean; readOnly?: boolean; maxFires?: number; expiresIn?: string; dynamic?: Partial<DynamicLoopState>; workflow?: WorkflowDefinition; actor?: WorkflowRuntimeActor; orchestration?: { definition: OrchestrationDefinitionInput; owner: OrchestrationActor } }): LoopEntry {
+  create(trigger: Trigger, prompt: string, opts: { recurring: boolean; autoTask?: boolean; taskBacklog?: boolean; readOnly?: boolean; maxFires?: number; expiresIn?: string; dynamic?: Partial<DynamicLoopState>; workflow?: WorkflowDefinition; parentTaskId?: string; actor?: WorkflowRuntimeActor; orchestration?: { definition: OrchestrationDefinitionInput; owner: OrchestrationActor } }): LoopEntry {
     return this.withLock(() => {
       // The limit bounds controllers that can still act; a finished batch never dispatches or wakes again.
       let finished = 0;
@@ -268,6 +268,7 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
           maxFires: opts.maxFires,
           dynamic: opts.dynamic,
           workflow: opts.workflow,
+          parentTaskId: opts.parentTaskId,
           actor: opts.actor,
           orchestration: opts.orchestration,
           expiresAt,

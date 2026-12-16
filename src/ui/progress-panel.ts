@@ -247,7 +247,14 @@ function monitorLines(monitors: readonly MonitorEntry[], now: number): PanelLine
   return lines;
 }
 
-function taskLines(tasks: readonly TaskEntry[], now: number): PanelLine[] {
+function taskLines(
+  tasks: readonly TaskEntry[],
+  now: number,
+  workflows: readonly LoopEntry[] = [],
+  loops: readonly LoopEntry[] = [],
+  nestedWorkflows: Set<string> = new Set(),
+  nestedSwarms: Set<string> = new Set(),
+): PanelLine[] {
   const counted = tasks.filter((task) => task.status !== "closed");
   const open = counted.filter((task) => task.status === "in_progress" || task.status === "pending");
   if (open.length === 0) return [];
@@ -271,6 +278,13 @@ function taskLines(tasks: readonly TaskEntry[], now: number): PanelLine[] {
       ]);
     } else {
       lines.push([seg("  ◻ ", "dim"), seg(`#${task.id} `, "dim"), seg(plainPanelText(task.subject), "muted")]);
+    }
+    for (const wf of workflows) {
+      if (wf.workflow?.parentTaskId !== task.id) continue;
+      nestedWorkflows.add(wf.id);
+      for (const line of workflowLines(wf, now, loops, nestedSwarms)) {
+        lines.push([seg("    "), ...line]);
+      }
     }
   }
   if (ordered.length > MAX_TASK_ROWS) lines.push([seg(`  … ${ordered.length - MAX_TASK_ROWS} more`, "dim")]);
@@ -343,9 +357,12 @@ export function layoutProgressPanel(input: ProgressPanelInput, width: number, ma
     return rank(a) - rank(b) || Number(a.id) - Number(b.id);
   });
   const nested = new Set<string>();
-  for (const entry of workflows.slice(0, MAX_DETAILED_WORKFLOWS)) lines.push(...workflowLines(entry, now, input.loops, nested));
-  if (workflows.length > MAX_DETAILED_WORKFLOWS) {
-    lines.push([seg(`◆ … ${workflows.length - MAX_DETAILED_WORKFLOWS} more workflows`, "dim")]);
+  const nestedWorkflows = new Set<string>();
+  const taskSection = taskLines(input.tasks, now, workflows, input.loops, nestedWorkflows, nested);
+  const topWorkflows = workflows.filter((entry) => !nestedWorkflows.has(entry.id));
+  for (const entry of topWorkflows.slice(0, MAX_DETAILED_WORKFLOWS)) lines.push(...workflowLines(entry, now, input.loops, nested));
+  if (topWorkflows.length > MAX_DETAILED_WORKFLOWS) {
+    lines.push([seg(`◆ … ${topWorkflows.length - MAX_DETAILED_WORKFLOWS} more workflows`, "dim")]);
   }
 
   // A swarm listed under its workflow phase is not listed again on its own.
@@ -356,7 +373,7 @@ export function layoutProgressPanel(input: ProgressPanelInput, width: number, ma
   }
 
   lines.push(...monitorLines(input.monitors ?? [], now));
-  lines.push(...taskLines(input.tasks, now));
+  lines.push(...taskSection);
 
   const bounded = lines.length > maxRows
     ? [...lines.slice(0, maxRows - 1), [seg(`… ${lines.length - maxRows + 1} more rows`, "dim")]]

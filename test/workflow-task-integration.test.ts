@@ -6,6 +6,7 @@ import extension from "../src/index.js";
 import { resolveLoopStorePath, resolveTaskStorePath } from "../src/runtime/scope.js";
 import { LoopStore } from "../src/store.js";
 import { TaskStore } from "../src/task-store.js";
+import { layoutProgressPanel, panelLineText } from "../src/ui/progress-panel.js";
 import { createMockPi } from "./helpers/mock-pi.js";
 
 // Every case drives the extension end to end and reopens fsync-backed stores on
@@ -408,5 +409,58 @@ describe("embedded workflow execution integration", () => {
     expect(completed.content[0].text).toContain("completed and deleted");
     expect(new LoopStore(h.loopPath).list()).toEqual([]);
     expect(new TaskStore(h.taskPath).list()).toEqual([]);
+  });
+
+  it("links workflows under parent tasks (explicit and single-active inferred) and renders them as a tree", async () => {
+    const h = await setup();
+    try {
+      for (const handler of h.extensionHandlers.get("session_start") ?? []) await handler(null, h.ctx);
+      await h.toolMap.get("TaskCreate")!.execute!("t1", { subject: "Ship migration", description: "Parent task" });
+      await h.toolMap.get("TaskClaim")!.execute!("c1", { id: "1" });
+
+      // Implicit single-active-task inference when taskId is omitted.
+      const inferred = await h.toolMap.get("WorkflowCreate")!.execute!("w1", {
+        goal: "Execute migration phases",
+        definition: RETRY_WORKFLOW,
+      });
+      expect(inferred.content[0].text).toContain("Parent task: #1");
+      const loopStore = new LoopStore(h.loopPath);
+      expect(loopStore.get("1")?.workflow?.parentTaskId).toBe("1");
+
+      // TaskList displays the attached workflow underneath its parent task.
+      const listed = await h.toolMap.get("TaskList")!.execute!("tl", {});
+      expect(listed.content[0].text).toContain("↳ workflow #1 [active · work]");
+
+      // Progress panel nests the workflow under task #1 without duplicating it at the top level.
+      const tasks = new TaskStore(h.taskPath).list();
+      const loops = loopStore.list();
+      const lines = layoutProgressPanel({ loops, tasks, now: Date.now() }, 80, 40).map(panelLineText);
+      const taskIdx = lines.findIndex((line) => line.includes("#1 ") && line.includes("Ship migration"));
+      const wfIdx = lines.findIndex((line) => line.includes("◆ #1 Execute migration phases"));
+      expect(taskIdx).toBeGreaterThanOrEqual(0);
+      expect(wfIdx).toBeGreaterThan(taskIdx);
+      expect(lines.filter((line) => line.includes("◆ #1 Execute migration phases"))).toHaveLength(1);
+
+      // Explicit taskId works even when multiple tasks are in_progress.
+      await h.toolMap.get("TaskCreate")!.execute!("t2", { subject: "Second task", description: "Another parent" });
+      await h.toolMap.get("TaskClaim")!.execute!("c2", { id: "2" });
+      const explicit = await h.toolMap.get("WorkflowCreate")!.execute!("w2", {
+        goal: "Explicit child workflow",
+        taskId: "2",
+        definition: RETRY_WORKFLOW,
+      });
+      expect(explicit.content[0].text).toContain("Parent task: #2");
+      expect(new LoopStore(h.loopPath).get("2")?.workflow?.parentTaskId).toBe("2");
+
+      // Ambiguous (2 active tasks, no taskId) leaves parentTaskId unset.
+      const standalone = await h.toolMap.get("WorkflowCreate")!.execute!("w3", {
+        goal: "Standalone workflow",
+        definition: RETRY_WORKFLOW,
+      });
+      expect(standalone.content[0].text).not.toContain("Parent task:");
+      expect(new LoopStore(h.loopPath).get("3")?.workflow?.parentTaskId).toBeUndefined();
+    } finally {
+      await h.emitExtension("session_shutdown", null, h.ctx);
+    }
   });
 });

@@ -230,6 +230,7 @@ export default function (pi: ExtensionAPI) {
       await adoptTaskBacklogLoops(undefined, () => generation === sessionGeneration);
     },
     getSessionGeneration: () => sessionGeneration,
+    getWorkflows: () => store.list().filter((entry) => entry.workflow !== undefined),
     updateWidget: () => {
       widget.update();
     },
@@ -681,6 +682,10 @@ export default function (pi: ExtensionAPI) {
     getSessionGeneration: () => sessionGeneration,
     getAdmissionProviders: () => [monitorWorkflowAdmissionProvider],
     runVerify: (command) => workflowVerifier.run(command),
+    resolveActiveTaskId: () => {
+      const active = (taskProvider?.listNativeTasks() ?? []).filter((task) => task.status === "in_progress");
+      return active.length === 1 ? active[0]!.id : undefined;
+    },
   });
 
   function handleMonitorDoneLoop(doneLoop: LoopEntry, monitorId: string): void {
