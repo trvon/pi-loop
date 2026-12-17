@@ -436,10 +436,18 @@ describe("embedded workflow execution integration", () => {
       const loops = loopStore.list();
       const lines = layoutProgressPanel({ loops, tasks, now: Date.now() }, 80, 40).map(panelLineText);
       const taskIdx = lines.findIndex((line) => line.includes("#1 ") && line.includes("Ship migration"));
-      const wfIdx = lines.findIndex((line) => line.includes("◆ #1 Execute migration phases"));
+      const wfIdx = lines.findIndex((line) => line.includes("  └ ◆ #1 Execute migration phases"));
       expect(taskIdx).toBeGreaterThanOrEqual(0);
       expect(wfIdx).toBeGreaterThan(taskIdx);
       expect(lines.filter((line) => line.includes("◆ #1 Execute migration phases"))).toHaveLength(1);
+
+      // Completing a parent-linked workflow reminds the agent to close its parent task.
+      const finished = await h.toolMap.get("WorkflowTransition")!.execute!("done1", {
+        id: "1",
+        outcome: "done",
+        evidence: "Migration complete.",
+      });
+      expect(finished.content[0].text).toContain("Next: close parent Task #1 with TaskUpdate when ready.");
 
       // Explicit taskId works even when multiple tasks are in_progress.
       await h.toolMap.get("TaskCreate")!.execute!("t2", { subject: "Second task", description: "Another parent" });

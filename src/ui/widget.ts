@@ -104,15 +104,22 @@ export class LoopWidget {
       if (activity) line += ` | ${activity}`;
     }
     const workflow = workflows.length === 1 ? workflows[0] : undefined;
+    const tasks = this.taskListProvider?.() ?? [];
+    const parentTask = workflow?.workflow?.parentTaskId
+      ? tasks.find((task) => task.id === workflow.workflow?.parentTaskId && (task.status === "in_progress" || task.status === "pending"))
+      : undefined;
     if (workflow?.workflow) {
       const activity = deriveWorkflowActivity(workflow);
-      line += ` | #${workflow.id} ${activity.status} ${formatCompactWorkflowDuration(activity.activityMs)} · ${workflow.workflow.currentState} ${formatCompactWorkflowDuration(activity.stateAgeMs)} · age ${formatCompactWorkflowDuration(activity.workflowAgeMs)}`;
+      const wfSegment = `#${workflow.id} ${activity.status} ${formatCompactWorkflowDuration(activity.activityMs)} · ${workflow.workflow.currentState} ${formatCompactWorkflowDuration(activity.stateAgeMs)} · age ${formatCompactWorkflowDuration(activity.workflowAgeMs)}`;
+      line += parentTask
+        ? ` | #${parentTask.id} ${parentTask.subject.slice(0, 32)} → ${wfSegment}`
+        : ` | ${wfSegment}`;
     }
     const orchestration = orchestrations.length === 1 ? orchestrations[0] : undefined;
     if (orchestration?.orchestration) {
       line += ` | ${orchestrationWidgetSummary(orchestration)}`;
     }
-    if (taskSummary.focusText) line += ` | ${taskSummary.focusText}`;
+    if (taskSummary.focusText && !parentTask) line += ` | ${taskSummary.focusText}`;
     return line;
   }
 

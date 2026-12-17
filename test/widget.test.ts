@@ -440,4 +440,33 @@ describe("LoopWidget status rendering", () => {
     widget.update();
     expect(latestStatusCall()).toEqual(["loops", undefined]);
   });
+
+  it("shows unified parent task → workflow status without duplicating active task focus", () => {
+    store.create({ type: "dynamic" }, "Execute migration phases", {
+      recurring: true,
+      parentTaskId: "1",
+      workflow: {
+        version: 1,
+        initialState: "investigate",
+        states: {
+          investigate: { prompt: "Inspect", on: { done: "done" } },
+          done: { prompt: "Done", terminal: "completed" },
+        },
+      },
+    });
+    widget.setTaskSummaryProvider(() => ({ count: 1, focusText: "active: Ship migration" }));
+    widget.setTaskListProvider(() => [{
+      id: "1",
+      subject: "Ship migration",
+      description: "Parent",
+      status: "in_progress",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }]);
+
+    widget.update();
+    const status = latestStatusCall()?.[1] as string;
+    expect(status).toContain("#1 Ship migration → #1 ");
+    expect(status).not.toContain("active: Ship migration");
+  });
 });

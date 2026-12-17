@@ -9,6 +9,7 @@ import {
   updateTask,
 } from "../runtime/task-mutations.js";
 import { TaskStore } from "../task-store.js";
+import type { LoopEntry } from "../types.js";
 
 
 const RELEASE_ACTION = "* Release to pending";
@@ -24,12 +25,14 @@ function formatAge(ms: number): string {
 export interface TasksCommandOptions {
   pi: ExtensionAPI;
   getNativeTaskStore: () => TaskStore | undefined;
+  /** Read-only workflow snapshot for inline display under parent tasks. */
+  getWorkflows?: () => readonly LoopEntry[];
   evaluateTaskBacklog: (taskStore: TaskStore, pendingCount: number) => Promise<TaskBacklogResult>;
   updateWidget: () => void;
 }
 
 export function registerTasksCommand(options: TasksCommandOptions): void {
-  const { pi, getNativeTaskStore, evaluateTaskBacklog, updateWidget } = options;
+  const { pi, getNativeTaskStore, getWorkflows, evaluateTaskBacklog, updateWidget } = options;
 
   function mutationContext(taskStore: TaskStore): TaskMutationContext {
     return { pi, taskStore, evaluateTaskBacklog, updateWidget };
@@ -67,9 +70,21 @@ export function registerTasksCommand(options: TasksCommandOptions): void {
     }
 
     const tasks = taskStore.list();
+    const workflowsByTask = new Map<string, LoopEntry[]>();
+    for (const loop of getWorkflows?.() ?? []) {
+      const parentId = loop.workflow?.parentTaskId;
+      if (!parentId || !loop.workflow) continue;
+      const list = workflowsByTask.get(parentId) ?? [];
+      list.push(loop);
+      workflowsByTask.set(parentId, list);
+    }
     const choices = tasks.map((task) => {
       const icon = task.status === "in_progress" ? ">" : task.status === "completed" ? "ok" : task.status === "closed" ? "x" : "*";
-      return `${icon} #${task.id} [${task.status}] ${task.subject.slice(0, 60)}`;
+      const attached = workflowsByTask.get(task.id) ?? [];
+      const wfBadge = attached.length > 0
+        ? ` · ◆ wf #${attached[0]!.id} [${attached[0]!.workflow!.currentState}]${attached.length > 1 ? ` +${attached.length - 1}` : ""}`
+        : "";
+      return `${icon} #${task.id} [${task.status}] ${task.subject.slice(0, 50)}${wfBadge}`;
     });
     choices.unshift("+ Create task");
     choices.push("< Back");
@@ -107,7 +122,11 @@ export function registerTasksCommand(options: TasksCommandOptions): void {
       : claimExpired
         ? `\n\nClaim lease expired ${formatAge(Date.now() - task.claim.leaseExpiresAt)} ago; the owner is presumed gone.`
         : "\n\nClaimed by a live owner; changes need its claim token.";
-    const action = await ui.select(`#${task.id}: ${task.subject}\n\n${task.description}${claimNote}`, actions);
+    const attachedWorkflows = workflowsByTask.get(task.id) ?? [];
+    const workflowNote = attachedWorkflows.length > 0
+      ? `\n\nWorkflows:\n${attachedWorkflows.map((wf) => `  ◆ #${wf.id} [${wf.status} · ${wf.workflow!.currentState}] ${wf.prompt.slice(0, 60)}`).join("\n")}`
+      : "";
+    const action = await ui.select(`#${task.id}: ${task.subject}\n\n${task.description}${workflowNote}${claimNote}`, actions);
     if (!action || action === "< Back") return viewNativeTasks(ui);
 
     // The menu can stay open for minutes: decide token versus override from the
