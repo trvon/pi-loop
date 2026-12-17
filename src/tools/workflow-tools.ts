@@ -257,9 +257,10 @@ export function registerWorkflowTools(options: WorkflowToolsOptions): void {
     description: "Create a durable named-state controller for one goal. Definition: {version:1,initialState,states:{id:{prompt,on,task?:{subject,description},maxAttempts?,loop?,terminal?}}}. State work is embedded atomically; terminal is completed or paused.",
     promptGuidelines: [
       "Use WorkflowCreate when a goal or parent task needs ordered phases, conditional outcomes, rework, or durable handoff; pass taskId to nest it under a task.",
+      "WorkflowCreate does not auto-spawn agents; initialState starts owned by you.",
       "Embed phase work in the workflow; every self-loop needs maxAttempts. Workflow phases settle via WorkflowTransition, not TaskClaim/TaskUpdate.",
-      "Persist in the correct owner: TaskUpdate for unfinished standalone tasks, LoopUpdate for dynamic loops, and WorkflowRevise or WorkflowTransition for workflow plan changes or completed phases.",
-      "Prefer MonitorCreate(workflowId) over cron polling for CI/waits; on cadenced states, omit pending self-loops and end the turn while pending.",
+      "Persist in the correct owner: TaskUpdate for unfinished standalone tasks, LoopUpdate for dynamic loops, WorkflowRevise/WorkflowTransition for workflows.",
+      "Prefer MonitorCreate(workflowId) over cron polling; on cadenced states, omit pending self-loops and end the turn while pending.",
     ],
     parameters: Type.Object({
       goal: Type.String({ description: "Overall workflow goal" }),
