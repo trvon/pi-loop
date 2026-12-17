@@ -284,11 +284,9 @@ A live claim owned by another runtime fails closed. Expired claims may be taken 
 Statuses: pending → in_progress → completed | closed
 Parameters: id, status, subject, description, claimId`,
     promptGuidelines: [
-      "TaskUpdate uses parameter `id`, not `taskId`.",
-      "Accepted parameters: `id` (required), `status`, `subject`, `description`, `claimId`.",
-      "TaskClaim already sets in_progress; do not repeat that update. Pass claimId when completing or closing claimed work.",
-      "Before handing off unfinished standalone work, use TaskUpdate to persist material progress, discovered dependencies, and the next action in its description; closed means intentionally abandoned.",
-      "When validation fails with 'must have required properties id', you passed `taskId` instead of `id`. Correct silently and retry.",
+      "TaskUpdate uses `id`, not `taskId` (`id`, `status`, `subject`, `description`, `claimId`). On 'must have required properties id', retry with `id`.",
+      "TaskClaim sets in_progress; pass claimId when completing/closing claimed work. Completing/closing a parent task must also settle its attached workflows (WorkflowTransition to completed, or LoopDelete if cancelled).",
+      "Before handing off unfinished standalone work, persist material progress, discovered dependencies, and the next action in description; closed means intentionally abandoned.",
     ],
     parameters: Type.Object({
       id: Type.String({ description: "Task ID to update" }),
