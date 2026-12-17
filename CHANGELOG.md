@@ -6,6 +6,19 @@
 
 * **tasks:** register the native task tools at `session_start` instead of six seconds after startup. A prompt sent inside that window used to go out with the pre-registration tool set, and the next request carried four more tools plus their prompt guidelines, so the request prefix changed once per session and every provider-side prompt cache missed (a full ~22k-token re-prefill on llama-server). The timer stays as a backstop and an external `pi-tasks` that answered the startup ping still wins.
 
+## [0.8.8](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.7...pi-loop-v0.8.8) (2026-12-17)
+
+
+### Features
+
+* tighten task-workflow UX across progress panel, status bar, /tasks, and completion ([f98b185](https://github.com/trvon/pi-loop/commit/f98b185891e28d42198ee51368d7c31b7fa950b1))
+* tighten task-workflow UX across progress panel, status bar, /tasks, and completion ([c768365](https://github.com/trvon/pi-loop/commit/c768365699cb17fb2c8a3b6f93d65910d3d6443c))
+
+
+### Bug Fixes
+
+* clarify WorkflowCreate does not auto-spawn agents ([04dcb21](https://github.com/trvon/pi-loop/commit/04dcb21ed23d4b149d37941409b78068cd15b966))
+
 ## [0.8.7](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.6...pi-loop-v0.8.7) (2026-12-16)
 
 
