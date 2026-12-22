@@ -202,6 +202,29 @@ runs 18 sessions. Without its model variable it reports `SKIP`, not a pass.
 See [controller routing evaluation](./CONTROLLER_ROUTING_EVAL.md) for inventories,
 observation boundaries, judgment rules and artifact paths.
 
+Prompt decisions:
+
+```bash
+PI_LOOP_MONITOR_EVAL_MODEL=deepseek/deepseek-flash \
+  npm run --silent test:e2e:prompts -- --followup --use-pi-provider > trials.jsonl
+```
+
+Use `openai-codex/gpt-5.6-sol` or `google/gemini-helium` for the same fixtures. Provider charges apply. `--use-pi-provider` opts into Pi credentials and its cached catalog. Otherwise the runner uses memory credentials and provider environment variables. No model variable means `SKIP`.
+
+Choose one suite. Add `--compact` to evaluate compact tool context.
+
+| Flag | Sessions | Decision measured |
+| --- | ---: | --- |
+| none | 9 | Monitor selection, trend binding, exit-only control |
+| `--transfer` | 12 | Profiling, ingestion, deployment, workflow wait |
+| `--surface` | 21 | One tool and argument contract per registered full-profile tool |
+| `--wakes` | 7 | First choice after replaying runtime-generated notifications as prompts |
+| `--followup` | 8 | Up to three assistant responses, with synthetic inspection results |
+
+All execution is blocked. Follow-up trials continue only for fully recognized batches of up to three inspections. Unknown commands and mixed batches stop the trial. A match means a proposed call, not a completed operation. A chart candidate requires a recognized literal declaration that binds to two fixture samples. Inspect-first results are not failures by themselves.
+
+Compare JSONL rows by scenario, attempt and prompt hash. Check observed model, contract hash and context before comparing latency or token counts. The summary on stderr uses nearest-rank median and p90. `npm run profile:monitor` measures parsing and chart layout without a provider.
+
 Subagent orchestration scenario:
 
 ```bash
