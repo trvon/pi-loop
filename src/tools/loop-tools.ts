@@ -4,6 +4,7 @@ import { computeIdleCooldownMs } from "../idle-cooldown.js";
 import { parseLoopDurationMs } from "../loop-expiry.js";
 import { formatTrigger } from "../loop-format.js";
 import { parseInterval } from "../loop-parse.js";
+import type { MonitorLookup } from "../monitor/index.js";
 import type { OrchestrationCancellation } from "../runtime/subagent-orchestration-runtime.js";
 import type { LoopEntry, Trigger } from "../types.js";
 import { orchestrationCancellationMessage, orchestrationLimitsLabel, orchestrationProgressLabel, orchestrationStatusLabel } from "../ui/orchestration-presentation.js";
@@ -54,22 +55,13 @@ interface SchedulerLike {
   nextFire(id: string): number | undefined;
 }
 
-interface MonitorLike {
-  id: string;
-  status: string;
-}
-
-interface MonitorManagerLike {
-  get(id: string): MonitorLike | undefined;
-}
-
 export interface LoopToolsOptions {
   pi: ExtensionAPI;
   registerTool?: ExtensionAPI["registerTool"];
   getStore: () => LoopStoreLike;
   getTriggerSystem: () => TriggerSystemLike;
   getScheduler: () => SchedulerLike;
-  getMonitorManager: () => MonitorManagerLike;
+  getMonitorManager: () => MonitorLookup;
   updateWidget: () => void;
   maybeBootstrapTaskLoop: (entry: LoopEntry) => Promise<boolean>;
   isTaskSystemReady: () => boolean;

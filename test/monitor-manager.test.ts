@@ -248,6 +248,78 @@ describe("MonitorManager", () => {
     manager.getProcess(entry.id)?.proc.emit("close", 0);
   });
 
+  it("keeps workflow display provenance out of terminal evidence and clears it at shutdown", async () => {
+    manager = new MonitorManager(pi, createSequentialSpawn(createMockChildProcess({ exitCode: null })));
+    const { id } = manager.create("trial");
+    const link = { workflowId: "3", monitorId: id, stateId: "train", transitionSeq: 1, attachedAt: 100 };
+    manager.linkWorkflow(link);
+    const terminal = vi.fn();
+    manager.onTerminal(id, terminal);
+    const child = manager.getProcess(id)!.proc;
+    child.stdout!.emit("data", Buffer.from('{"metrics":{"loss":1}}\n'));
+    expect(manager.list()[0]?.workflowLink).toEqual(link);
+    expect(manager.get(id)).not.toHaveProperty("workflowLink");
+    child.emit("close", 0);
+    expect(terminal).toHaveBeenCalledOnce();
+    expect(terminal.mock.calls[0]?.[0]).not.toHaveProperty("workflowLink");
+    await manager.shutdown();
+    expect(manager.list()).toEqual([]);
+  });
+
+  it("refreshes a subscribed dashboard on telemetry and detaches it on shutdown", async () => {
+    manager = new MonitorManager(pi, createSequentialSpawn(createMockChildProcess({ exitCode: null })));
+    const { id } = manager.create("experiment");
+    const refresh = vi.fn();
+    const close = vi.fn();
+    const removed = vi.fn();
+    manager.subscribe(removed, removed)();
+    manager.subscribe(refresh, close);
+    const child = manager.getProcess(id)!.proc;
+    child.stdout!.emit("data", Buffer.from('{"view":{"components":[{"type":"value","bind":"x"}]},"metrics":{"x":2}}\n'));
+    expect(refresh).toHaveBeenCalledOnce();
+    child.emit("close", 0);
+    await manager.shutdown();
+    expect(close).toHaveBeenCalledOnce();
+    expect(removed).not.toHaveBeenCalled();
+    expect(manager.list()).toEqual([]);
+  });
+
+  it("infers from split metrics, honors explicit clearing across chunks and accepts a new view", () => {
+    manager = new MonitorManager(pi, createSequentialSpawn(createMockChildProcess({ exitCode: null })));
+    const { id } = manager.create("experiment");
+    const child = manager.getProcess(id)!.proc;
+    const send = (line: string) => child.stdout!.emit("data", Buffer.from(line));
+    send('{"metr');
+    send('ics":{"rate":4}}\n');
+    expect(manager.list()[0]?.view?.components[0]?.bind).toBe("rate");
+    send('{"view":{"components":[]}}\n');
+    send('{"metrics":{"rate":5}}\n');
+    expect(manager.get(id)?.view).toBeUndefined();
+    send('{"view":{"components":[{"type":"value","bind":"rate"}]},"metrics":{"rate":6}}\n');
+    expect(manager.get(id)?.view?.components[0]?.samples[0]?.value).toBe(6);
+    child.emit("close", 0);
+  });
+
+  it("streams bounded chart snapshots without losing ordinary output or progress", () => {
+    manager = new MonitorManager(pi, createSequentialSpawn(createMockChildProcess({ exitCode: null })));
+    const { id } = manager.create("experiment");
+    const child = manager.getProcess(id)!.proc;
+    const send = (text: string) => child.stdout!.emit("data", Buffer.from(text));
+    send('{"view":{"components":[{"type":"line","bind":"loss"}]}}\n{"met');
+    send('rics":{"loss":0},"progress":{"current":1}}\n');
+    const first = manager.get(id)?.view;
+    send(Array.from({ length: 513 }, (_, loss) => JSON.stringify({ metrics: { loss } })).join("\n") + "\n");
+    send('{"metrics":{"loss":"bad"}}\nordinary output\n');
+    child.emit("close", 0);
+    const result = manager.get(id)!;
+    expect(first?.components[0]?.samples).toHaveLength(1);
+    expect(result.view?.components[0]?.samples).toHaveLength(512);
+    expect(result.view?.components[0]?.samples.at(-1)?.value).toBe(512);
+    expect(result.progress?.current).toBe(1);
+    expect(result.outputBuffer.at(-1)).toBe("ordinary output");
+    expect(result.status).toBe("completed");
+  });
+
   it("extracts structured progress from JSON Lines without treating ordinary output as progress", () => {
     manager = new MonitorManager(
       pi,

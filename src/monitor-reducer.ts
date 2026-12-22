@@ -1,9 +1,11 @@
+import { reduceTelemetry } from "./monitor/view.js";
 import type { MonitorEntry, MonitorProgress } from "./types.js";
 
 type ReducerSource = "tool" | "command" | "scheduler" | "eventbus" | "monitor" | "session" | "coordinator" | "system";
 
 export interface MonitorReducerEntry extends MonitorEntry {
   onDoneRegistered?: boolean;
+  viewCleared?: true;
 }
 
 export interface MonitorReducerState {
@@ -154,6 +156,16 @@ export function reduceMonitorState(state: MonitorReducerState, event: MonitorRed
   const monitor: MonitorReducerEntry = { ...current };
 
   if (event.type === "MONITOR_OUTPUT") {
+    if (monitor.status === "running") {
+      const view = reduceTelemetry(current.viewCleared ? null : current.view, event.payload.lines, event.at);
+      if (view) {
+        monitor.view = view;
+        delete monitor.viewCleared;
+      } else if (view === null) {
+        delete monitor.view;
+        monitor.viewCleared = true;
+      }
+    }
     monitor.outputLines += event.payload.lines.length;
     monitor.outputBuffer = [...monitor.outputBuffer, ...event.payload.lines].slice(-200);
     monitor.lastOutputAt = event.at;

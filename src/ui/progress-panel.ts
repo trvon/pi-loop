@@ -5,6 +5,7 @@ import type { LoopEntry, MonitorEntry } from "../types.js";
 import { getWorkflowOutcomeAvailability } from "../workflow-reducer.js";
 import { activeCardGlyphs } from "./card-style.js";
 import { isOrchestrationInProgress, orchestrationInFlightLabel, orchestrationStatusLabel } from "./orchestration-presentation.js";
+import { renderView } from "./view-renderer.js";
 import { deriveWorkflowActivity, formatCompactWorkflowDuration, workflowAttemptLabel } from "./workflow-presentation.js";
 
 /**
@@ -159,7 +160,7 @@ function swarmTotalsLine(swarms: readonly LoopEntry[]): PanelLine {
  * A workflow's state trail. A swarm started from a phase is listed under that phase's row, and
  * `nested` receives its id so the caller does not list it a second time on its own.
  */
-function workflowLines(entry: LoopEntry, now: number, loops: readonly LoopEntry[] = [], nested: Set<string> = new Set()): PanelLine[] {
+function workflowLines(entry: LoopEntry, now: number, loops: readonly LoopEntry[], nested: Set<string>, chart: PanelLine[]): PanelLine[] {
   const workflow = entry.workflow;
   if (!workflow) return [];
   const activity = deriveWorkflowActivity(entry, now);
@@ -185,6 +186,7 @@ function workflowLines(entry: LoopEntry, now: number, loops: readonly LoopEntry[
         `    ${activity.status}${waiting} ${formatCompactWorkflowDuration(activity.activityMs)}`,
         ACTIVITY_TONE[activity.status],
       )]);
+      lines.push(...chart);
     } else if ((workflow.attemptsByState[name] ?? 0) > 0) {
       // A phase re-entered on rework is counted by its latest swarm.
       const latest = swarms.filter((swarm) => swarm.orchestration?.phase?.state === name).at(-1)?.orchestration;
@@ -218,42 +220,61 @@ function orchestrationLine(entry: LoopEntry): PanelLine {
   ];
 }
 
+// Numeric monitor ids can recur after restart. Only a local attachment to this
+// exact wait permits nesting; a persisted wait alone cannot identify a process.
+function attachedChart(entry: LoopEntry, monitor: MonitorEntry): boolean {
+  const run = entry.workflow;
+  const wait = run?.waitingMonitor;
+  const link = monitor.workflowLink;
+  return !!(wait && link && monitor.view && monitor.status === "running"
+    && link.workflowId === entry.id && link.monitorId === monitor.id && wait.monitorId === monitor.id
+    && link.attachedAt === wait.attachedAt && link.stateId === wait.stateId && wait.stateId === run.currentState
+    && link.transitionSeq === wait.transitionSeq && wait.transitionSeq === run.transitionSeq);
+}
+
 /**
  * Running monitors only. Output is untrusted process text, so it passes through
  * the same control-byte stripping as model-authored names. Nothing here stops,
  * waits on, or infers the state of a process beyond its last reported snapshot.
  */
-function monitorLines(monitors: readonly MonitorEntry[], now: number): PanelLine[] {
+function monitorLines(monitors: readonly MonitorEntry[], now: number, width: number): PanelLine[] {
   const running = monitors.filter((monitor) => monitor.status === "running").sort((a, b) => a.startedAt - b.startedAt);
   const lines: PanelLine[] = [];
   for (const monitor of running.slice(0, MAX_MONITOR_ROWS)) {
-    const label = plainPanelText(monitor.description?.trim() ? monitor.description : monitor.command ?? "");
+    const label = plainPanelText(monitor.view?.title || monitor.description?.trim() || monitor.command || "");
     lines.push([
       seg("▶ ", "accent"),
       seg(`#${plainPanelText(monitor.id)} `, "dim"),
       seg(`${formatCompactWorkflowDuration(now - monitor.startedAt)} `, "muted"),
       seg(label),
     ]);
-    // A monitor that never printed has been silent since it started.
-    const quietMs = now - (monitor.lastOutputAt ?? monitor.startedAt);
-    const lastLine = plainPanelText(monitor.outputBuffer?.at(-1) ?? "");
-    if (quietMs >= MONITOR_QUIET_MS) {
-      lines.push([seg(`    quiet ${formatCompactWorkflowDuration(quietMs)} `, "warning"), seg(lastLine, "dim")]);
-    } else if (lastLine) {
-      lines.push([seg("    ", "dim"), seg(lastLine, "dim")]);
-    }
+    lines.push(...monitorDetails(monitor, now, width));
   }
   if (running.length > MAX_MONITOR_ROWS) lines.push([seg(`▶ … ${running.length - MAX_MONITOR_ROWS} more`, "dim")]);
+  return lines;
+}
+
+function monitorDetails(monitor: MonitorEntry, now: number, width: number): PanelLine[] {
+  const lines: PanelLine[] = [];
+  const quietMs = now - (monitor.lastOutputAt ?? monitor.startedAt);
+  if (monitor.view) {
+    for (const row of renderView(monitor.view, width - 4)) lines.push([seg(`    ${plainPanelText(row)}`)]);
+  }
+  const lastLine = monitor.view ? "" : plainPanelText(monitor.outputBuffer?.at(-1) ?? "");
+  if (quietMs >= MONITOR_QUIET_MS) {
+    lines.push([seg(`    quiet ${formatCompactWorkflowDuration(quietMs)} `, "warning"), seg(lastLine, "dim")]);
+  } else if (lastLine) {
+    lines.push([seg("    ", "dim"), seg(lastLine, "dim")]);
+  }
   return lines;
 }
 
 function taskLines(
   tasks: readonly TaskEntry[],
   now: number,
-  workflows: readonly LoopEntry[] = [],
-  loops: readonly LoopEntry[] = [],
-  nestedWorkflows: Set<string> = new Set(),
-  nestedSwarms: Set<string> = new Set(),
+  workflows: readonly LoopEntry[],
+  nestedWorkflows: Set<string>,
+  renderWorkflow: (entry: LoopEntry) => PanelLine[],
 ): PanelLine[] {
   const counted = tasks.filter((task) => task.status !== "closed");
   const open = counted.filter((task) => task.status === "in_progress" || task.status === "pending");
@@ -282,7 +303,7 @@ function taskLines(
     for (const wf of workflows) {
       if (wf.workflow?.parentTaskId !== task.id) continue;
       nestedWorkflows.add(wf.id);
-      const wfRows = workflowLines(wf, now, loops, nestedSwarms);
+      const wfRows = renderWorkflow(wf);
       wfRows.forEach((line, index) => {
         lines.push([seg(index === 0 ? "  └ " : "  ", "dim"), ...line]);
       });
@@ -359,9 +380,18 @@ export function layoutProgressPanel(input: ProgressPanelInput, width: number, ma
   });
   const nested = new Set<string>();
   const nestedWorkflows = new Set<string>();
-  const taskSection = taskLines(input.tasks, now, workflows, input.loops, nestedWorkflows, nested);
+  const monitors = input.monitors ?? [];
+  const embedded = new Set<string>();
+  const renderWorkflow = (entry: LoopEntry) => {
+    const monitor = monitors.find(candidate => attachedChart(entry, candidate));
+    if (monitor) embedded.add(monitor.id);
+    // The workflow's waiting line already supplies the monitor identity.
+    const chart = monitor ? monitorDetails(monitor, now, width - 2) : [];
+    return workflowLines(entry, now, input.loops, nested, chart);
+  };
+  const taskSection = taskLines(input.tasks, now, workflows, nestedWorkflows, renderWorkflow);
   const topWorkflows = workflows.filter((entry) => !nestedWorkflows.has(entry.id));
-  for (const entry of topWorkflows.slice(0, MAX_DETAILED_WORKFLOWS)) lines.push(...workflowLines(entry, now, input.loops, nested));
+  for (const entry of topWorkflows.slice(0, MAX_DETAILED_WORKFLOWS)) lines.push(...renderWorkflow(entry));
   if (topWorkflows.length > MAX_DETAILED_WORKFLOWS) {
     lines.push([seg(`◆ … ${topWorkflows.length - MAX_DETAILED_WORKFLOWS} more workflows`, "dim")]);
   }
@@ -373,7 +403,7 @@ export function layoutProgressPanel(input: ProgressPanelInput, width: number, ma
     lines.push([seg(`◇ … ${orchestrations.length - MAX_ORCHESTRATION_ROWS} more`, "dim")]);
   }
 
-  lines.push(...monitorLines(input.monitors ?? [], now));
+  lines.push(...monitorLines(monitors.filter(m => !embedded.has(m.id)), now, width));
   lines.push(...taskSection);
 
   const bounded = lines.length > maxRows

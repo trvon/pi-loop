@@ -53,6 +53,18 @@ MonitorList
 MonitorStop monitorId="1"
 ```
 
+Open `/loop monitor [id]` to inspect a running or recently finished command. Press `c` to pin a snapshot, `Tab` to compare another run, `j`/`k` to scroll, and `q` to close. The comparison shows retained means for charts and latest values for `value` components with the same key, type and unit.
+
+Flush one JSON object per line. Numeric `metrics` produce charts automatically. Send a `view` first to select series, labels and units:
+
+```jsonl
+{"view":{"title":"Training","components":[{"type":"line","bind":"loss"},{"type":"bar","bind":"speed","unit":"tok/s"}]}}
+{"metrics":{"loss":0.92,"speed":810}}
+{"metrics":{"loss":0.81,"speed":842}}
+```
+
+A new view resets history. `{"view":{"components":[]}}` disables charts until the next view. Use `line`, `bar`, `value` or `progress` (positive `total`). The panel shows two components; the dashboard shows up to eight. Charts retain 512 samples in arrival order and show column peaks when compressed. History is process-local. See `examples/monitor-trial.mjs` in the repository for opt-in recording and replay.
+
 Run a finite batch of independent subagent work after the parent becomes idle:
 
 ```text

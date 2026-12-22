@@ -468,6 +468,9 @@ export interface MonitorEntry {
   stopReason?: "manual" | "timeout";
   outputLines: number;
   outputBuffer: string[];
+  view?: import("./monitor/view.js").MonitorView;
+  /** Display-only provenance added to local listings, never workflow evidence. */
+  workflowLink?: Readonly<WorkflowMonitorWait & { workflowId: string }>;
   lastActivityAt?: number;
   lastOutputAt?: number;
   outputRatePerMinute?: number;
@@ -493,6 +496,7 @@ export interface MonitorProgress {
 
 export interface MonitorProcess {
   entry: MonitorEntry;
+  workflowLink?: MonitorEntry["workflowLink"];
   pid: number;
   proc: import("node:child_process").ChildProcess;
   abortController: AbortController;

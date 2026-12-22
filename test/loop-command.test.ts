@@ -36,6 +36,46 @@ describe("registerLoopCommand", () => {
     h = setup();
   });
 
+  it("keeps dashboard controls above the Pi footer at 52×17", async () => {
+    const monitors = {
+      list: () => [{ id: "7", command: "trial", status: "running", outputBuffer: Array(30).fill("sample") }],
+      subscribe: () => vi.fn(),
+    };
+    const { command } = setup({ monitors });
+    const ctx = createCtx();
+    const custom = vi.fn(async factory => {
+      const panel = factory({ terminal: { rows: 17 } }, null, null, vi.fn());
+      // Pi reserves three footer lines and a spacer in this layout.
+      expect(panel.render(52).slice(0, 13).at(-1)).toContain("q close");
+    });
+    await command.handler!("monitor 7", { ...ctx, hasUI: true, ui: { ...ctx.ui, custom } });
+    expect(custom).toHaveBeenCalledOnce();
+  });
+
+  it("opens the live monitor view without creating loops and releases its subscription", async () => {
+    const unsubscribe = vi.fn();
+    let status = "running";
+    const monitors = {
+      list: () => [{ id: "7", command: "trial", status, outputBuffer: ["hello"] }],
+      subscribe: vi.fn(() => unsubscribe),
+    };
+    const { command, store } = setup({ monitors });
+    const ctx = createCtx();
+    const custom = vi.fn(async factory => {
+      const done = vi.fn();
+      const panel = factory({ terminal: { rows: 24 } }, null, null, done);
+      expect(panel.render(36)[0]).toContain("running");
+      status = "completed";
+      expect(panel.render(36)[0]).toContain("completed");
+      panel.handleInput("q");
+      expect(done).toHaveBeenCalledOnce();
+    });
+    await command.handler!("monitor 7", { ...ctx, hasUI: true, ui: { ...ctx.ui, custom } });
+    expect(custom).toHaveBeenCalledOnce();
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(store.list()).toEqual([]);
+  });
+
   it("registers a loop command with a description", () => {
     expect(h.command).toBeDefined();
     expect(h.command.description).toContain("dynamic goal loop");
