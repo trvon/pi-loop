@@ -1,4 +1,4 @@
-import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason, LoopExpirySource } from "../types.js";
+import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason, LoopExpirySource, MonitorWakeContext } from "../types.js";
 
 export type LoopAutoDeleteReason = "task_backlog_empty";
 
@@ -24,6 +24,7 @@ export interface LoopExpiredPayload {
   loopId: string;
   prompt: string;
   trigger: LoopEntry["trigger"];
+  monitor?: MonitorWakeContext;
   recurring: boolean;
   createdAt: number;
   expiresAt: number;
@@ -73,6 +74,7 @@ export function buildLoopExpiredPayload(
     loopId: entry.id,
     prompt: entry.prompt,
     trigger: entry.trigger,
+    ...(entry.monitor ? { monitor: entry.monitor } : {}),
     recurring: entry.recurring,
     createdAt: entry.createdAt,
     expiresAt: entry.expiresAt,

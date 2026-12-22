@@ -37,6 +37,17 @@ export interface EventTrigger {
   filter?: string;
 }
 
+/**
+ * Monitor that a one-shot `monitor:done` / `monitor:timeout` wake loop belongs to.
+ * The monitor itself is process-local; this context lets a retirement notice say
+ * which command was being watched after the monitor is gone.
+ */
+export interface MonitorWakeContext {
+  monitorId: string;
+  command: string;
+  description?: string;
+}
+
 export interface HybridTrigger {
   type: "hybrid";
   cron: string;
@@ -443,6 +454,7 @@ export interface LoopEntry {
   dynamic?: DynamicLoopState;
   workflow?: WorkflowRunState;
   orchestration?: OrchestrationState;
+  monitor?: MonitorWakeContext;
 }
 
 export type WorkflowMonitorSettlement =
