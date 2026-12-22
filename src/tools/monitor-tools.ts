@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { LoopEntry, MonitorEntry, MonitorProgress, Trigger, WorkflowMonitorWait, WorkflowRuntimeActor } from "../types.js";
+import type { LoopEntry, MonitorEntry, MonitorProgress, MonitorWakeContext, Trigger, WorkflowMonitorWait, WorkflowRuntimeActor } from "../types.js";
 import { renderToolCall, renderToolResult, toolArg } from "../ui/tool-renderer.js";
 import { displayRows, textResult } from "./tool-result.js";
 
@@ -20,6 +20,7 @@ interface LoopStoreLike {
     readOnly?: boolean;
     maxFires?: number;
     expiresIn?: string;
+    monitor?: MonitorWakeContext;
   }): LoopEntry;
   attachWorkflowMonitor(
     id: string,
@@ -46,6 +47,20 @@ export interface MonitorToolsOptions {
   updateWidget: () => void;
   handleMonitorDoneLoop: (doneLoop: LoopEntry, monitorId: string) => void;
   handleWorkflowMonitorWait: (entry: LoopEntry) => void;
+}
+
+const MAX_MONITOR_WAKE_COMMAND = 240;
+
+/** Bounded copy of the monitored command, stored with the wake loop so a stale retirement notice can name it. */
+function monitorWakeContext(monitor: MonitorEntry): MonitorWakeContext {
+  const command = monitor.command.length > MAX_MONITOR_WAKE_COMMAND
+    ? `${monitor.command.slice(0, MAX_MONITOR_WAKE_COMMAND - 3)}...`
+    : monitor.command;
+  return {
+    monitorId: monitor.id,
+    command,
+    ...(monitor.description ? { description: monitor.description } : {}),
+  };
 }
 
 function formatRemaining(ms: number): string {
@@ -184,7 +199,11 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
     try {
       if (params.onDone) {
         const doneTrigger: Trigger = { type: "event", source: "monitor:done", filter: JSON.stringify({ monitorId: entry.id }) };
-        const doneLoop = store.create(doneTrigger, params.onDone, { recurring: false, expiresIn: params.expiresIn });
+        const doneLoop = store.create(doneTrigger, params.onDone, {
+          recurring: false,
+          expiresIn: params.expiresIn,
+          monitor: monitorWakeContext(entry),
+        });
         handleMonitorDoneLoop(doneLoop, entry.id);
         onDoneMsg = `\nCompletion wake loop #${doneLoop.id}: fires when the monitor completes — no polling needed`;
       } else if (!workflow) {
@@ -194,7 +213,7 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
           `${entry.timeout > 0
             ? `Monitor #${entry.id} became stale after ${entry.timeout}ms without output or progress, or exited with a failure.`
             : `Monitor #${entry.id} exited with a failure.`} Inspect MonitorList, report the failure, and decide whether to retry or recover the command.`,
-          { recurring: false, expiresIn: params.expiresIn },
+          { recurring: false, expiresIn: params.expiresIn, monitor: monitorWakeContext(entry) },
         );
         handleMonitorDoneLoop(timeoutLoop, entry.id);
         onDoneMsg = `\nFailure alert loop #${timeoutLoop.id}: wakes the agent only if the monitor fails or times out`;
