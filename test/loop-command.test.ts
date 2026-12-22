@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { registerLoopCommand } from "../src/commands/loop-command.js";
+import { reduceView } from "../src/monitor/view.js";
 import { CronScheduler } from "../src/scheduler.js";
 import { LoopStore } from "../src/store.js";
 import { createCtx, createMockPi } from "./helpers/mock-pi.js";
@@ -34,6 +35,35 @@ describe("registerLoopCommand", () => {
   let h: ReturnType<typeof setup>;
   beforeEach(() => {
     h = setup();
+  });
+
+  it("compares a frozen baseline across repaints and closes on service teardown", async () => {
+    const view = (loss: number) => reduceView(undefined, [JSON.stringify({ metrics: { loss } })], 0);
+    const first = { id: "7", status: "running", view: view(10) };
+    const unsubscribe = vi.fn();
+    const subscribe = vi.fn((_refresh: () => void, _close: () => void) => unsubscribe);
+    const { command } = setup({ monitors: { list: () => [first, { id: "8", status: "completed", view: view(4) }], subscribe } });
+    const ctx = createCtx();
+    const custom = vi.fn(async factory => {
+      const done = vi.fn();
+      const requestRender = vi.fn();
+      const panel = factory({ terminal: { rows: 24 }, requestRender }, null, null, done);
+      const [refresh, close] = subscribe.mock.calls[0]!;
+      panel.handleInput("c");
+      first.view = view(9);
+      requestRender.mockClear();
+      refresh();
+      expect(requestRender).toHaveBeenCalledOnce();
+      panel.handleInput("\t");
+      expect(panel.render(52)).toContain("Baseline #7 → #8");
+      expect(panel.render(52)).toContain("10 → 4 (-6)");
+      panel.handleInput("c");
+      expect(panel.render(52).join("\n")).not.toContain("Baseline");
+      close();
+      expect(done).toHaveBeenCalledOnce();
+    });
+    await command.handler!("monitor", { ...ctx, hasUI: true, ui: { ...ctx.ui, custom } });
+    expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
   it("keeps dashboard controls above the Pi footer at 52×17", async () => {
