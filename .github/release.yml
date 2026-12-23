@@ -1,0 +1,14 @@
+changelog:
+  categories:
+    - title: "🚀 Features"
+      labels: [enhancement, feature]
+    - title: "🐛 Bug fixes"
+      labels: [bug, fix]
+    - title: "⚡ Performance"
+      labels: [performance]
+    - title: "🧪 Testing and benchmarks"
+      labels: [testing, tests, benchmarks]
+    - title: "📚 Documentation"
+      labels: [documentation]
+    - title: Other changes
+      labels: ["*"]
