@@ -6,6 +6,21 @@
 
 * **tasks:** register the native task tools at `session_start` instead of six seconds after startup. A prompt sent inside that window used to go out with the pre-registration tool set, and the next request carried four more tools plus their prompt guidelines, so the request prefix changed once per session and every provider-side prompt cache missed (a full ~22k-token re-prefill on llama-server). The timer stays as a backstop and an external `pi-tasks` that answered the startup ping still wins.
 
+## [0.8.9](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.8...pi-loop-v0.8.9) (2026-12-23)
+
+
+### Features
+
+* **monitors:** name the monitored command in stale wake retirement notices ([5916bd0](https://github.com/trvon/pi-loop/commit/5916bd0ef4376f47eaeeefb21c8c7edfa6fbeb09))
+* **monitors:** name the monitored command in stale wake retirement notices ([102a209](https://github.com/trvon/pi-loop/commit/102a2091bdd07a119b366baa2f20a3676695e6ac))
+* **monitors:** render bounded live charts beside workflow and task progress ([9c46a91](https://github.com/trvon/pi-loop/commit/9c46a91ecf6c2672d5d3be4c8b919b9d7644a787))
+
+
+### Bug Fixes
+
+* **prompts:** direct agents to settle attached workflows when closing parent tasks ([df8d078](https://github.com/trvon/pi-loop/commit/df8d07850132b4aaa93d16dc8287fa2b959fe9de))
+* **prompts:** direct agents to settle attached workflows when closing parent tasks ([dae00ad](https://github.com/trvon/pi-loop/commit/dae00ad7acb777b818d818d3f4a7ef15088c3fa0))
+
 ## [0.8.8](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.7...pi-loop-v0.8.8) (2026-12-17)
 
 
