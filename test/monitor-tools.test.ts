@@ -70,6 +70,7 @@ describe("MonitorCreate", () => {
     expect(h.handleMonitorDoneLoop).toHaveBeenCalledWith(expect.objectContaining({
       prompt: expect.stringContaining("Monitor #1 became stale"),
       trigger: expect.objectContaining({ type: "event", source: "monitor:timeout" }),
+      monitor: { monitorId: "1", command: "npm test" },
     }), "1");
     expect(h.toolMap.get("MonitorCreate")?.renderShell).not.toBe("self");
     expect(h.toolMap.get("MonitorCreate")?.renderCall).toBeTypeOf("function");
@@ -190,6 +191,16 @@ describe("MonitorCreate", () => {
     expect(monitorId).toBe("1");
     expect(doneLoop.recurring).toBe(false);
     expect(doneLoop.trigger).toMatchObject({ type: "event", source: "monitor:done" });
+    expect(doneLoop.monitor).toEqual({ monitorId: "1", command: "npm test" });
+  });
+
+  it("bounds the monitored command stored on the wake loop", async () => {
+    const h = setup();
+    const command = `echo ${"x".repeat(400)}`;
+    await h.text("MonitorCreate", { command, onDone: "Report results" });
+    const [doneLoop] = h.handleMonitorDoneLoop.mock.calls[0];
+    expect(doneLoop.monitor.command).toHaveLength(240);
+    expect(doneLoop.monitor.command.endsWith("...")).toBe(true);
   });
 
   it("AUD-08: a foreign runtime cannot attach a monitor to work under another live lease", async () => {

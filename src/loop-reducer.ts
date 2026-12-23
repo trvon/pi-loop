@@ -1,5 +1,5 @@
 import { applyOrchestrationEvent, createOrchestrationState, type OrchestrationEvent } from "./orchestration-reducer.js";
-import type { DynamicLoopState, LoopEntry, LoopFireOrigin, LoopPauseKind, OrchestrationActor, OrchestrationDefinitionInput, Trigger, WorkflowAdmissionRecord, WorkflowDefinition, WorkflowMonitorWait, WorkflowRevisionChange, WorkflowRuntimeActor } from "./types.js";
+import type { DynamicLoopState, LoopEntry, LoopFireOrigin, LoopPauseKind, MonitorWakeContext, OrchestrationActor, OrchestrationDefinitionInput, Trigger, WorkflowAdmissionRecord, WorkflowDefinition, WorkflowMonitorWait, WorkflowRevisionChange, WorkflowRuntimeActor } from "./types.js";
 import { createWorkflowRun, transitionWorkflowRun } from "./workflow-reducer.js";
 import { reviseWorkflowRun, type WorkflowRevisionSummary } from "./workflow-revision.js";
 
@@ -40,6 +40,7 @@ export type LoopReducerEvent =
       parentTaskId?: string;
       actor?: WorkflowRuntimeActor;
       orchestration?: { definition: OrchestrationDefinitionInput; owner: OrchestrationActor };
+      monitor?: MonitorWakeContext;
       expiresAt: number;
     };
   }
@@ -251,6 +252,7 @@ export function reduceLoopState(state: LoopReducerState, event: LoopReducerEvent
       orchestration: event.payload.orchestration
         ? createOrchestrationState(event.payload.orchestration.definition, event.payload.orchestration.owner, event.at)
         : undefined,
+      monitor: event.payload.monitor,
     };
     next.loopsById[id] = loop;
     return {
