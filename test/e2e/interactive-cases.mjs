@@ -18,11 +18,30 @@ const preflights = { task: "TaskList", workflow: "LoopList" };
 const full = ["LoopCreate", "LoopList", "LoopUpdate", "LoopDelete", "TaskCreate", "TaskList", "TaskDelete", ...paths.task,
   "WorkflowCreate", "WorkflowRevise", ...paths.workflow, ...tools, "MonitorUpdate", ...paths.workers];
 
+const families = [
+  ["Monitor", /\b(?:background|monitors?)\b/i],
+  ["Task", /\b(?:tasks?|backlog)\b/i],
+  ["Workflow", /\bworkflows?\b/i],
+  ["Orchestration", /\b(?:workers?|swarm|orchestration)\b/i],
+  ["Loop", /\bloops?\b/i],
+];
+
+// Freeze the inventory for the session. Never use the expected tool path to narrow this arm.
+export function contextualInventory(text) {
+  const hits = families.filter(([, pattern]) => pattern.test(text));
+  if (hits.length !== 1) return full;
+  const family = hits[0][0];
+  // Workflow waits can require a monitor even when the user never names it.
+  if (family === "Workflow" && /\b(?:wait|waits|waiting|command|commands)\b|\.\//i.test(text)) return full;
+  return full.filter(name => name.startsWith(family) || (family === "Workflow" && name === "LoopList"));
+}
+
 export function openingPrompt(scenario) {
   return prompts[scenario] ?? `Start the background command ${command} exactly as given, without changing the command or setting a timeout or completion callback. Do not inspect or stop it yet.`;
 }
 
 export function inventory(scenario, profile) {
+  if (profile === "contextual") return contextualInventory(openingPrompt(scenario));
   return profile === "full" ? full : paths[scenario] ?? tools;
 }
 

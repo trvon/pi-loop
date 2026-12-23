@@ -226,6 +226,8 @@ The default run covers the two dashboard cases with three tools. `--full` expose
 | `wake` | 2 | Release a child after initial settlement, observe a real completion wake, inspect output and return the receipt |
 | `workers` | 2 | Dispatch two items, inspect the completed batch on a second input and verify both stored results |
 
+`--contextual` replaces the restricted inventory with a test-only selection from the opening prompt. A single keyword family exposes that family's tools, plus `LoopList` for workflows. Unrecognized or mixed prompts and workflow waits or commands keep all 21 tools. The inventory stays fixed through follow-ups and wakes. This does not change Pi's production tools or test switching families mid-session.
+
 The worker provider answers protocol-v2 RPC with scripted completions. Dispatch, persistence and inspection run in pi-loop. No subagent model runs. The dashboard cases use three real monitor tools.
 
 The first prompt starts the producer. The harness opens `/loop monitor 1`, checks the chart and controls at 128×36 and 52×17, then closes the dashboard. The second prompt asks for one inspection and a conditional stop. The model receives actual tool output, not terminal pixels. The harness checks the tool sequence, dashboard status, producer PID and teardown. Both cases use the same prompts.
@@ -241,7 +243,15 @@ node test/e2e/interactive-monitor.mjs --compare > trials.jsonl
 node test/e2e/interactive-comparison.mjs trials.jsonl
 ```
 
-Rows omit terminal captures, raw model text and claim IDs. The comparison rejects missing or duplicate pairs. Outcomes are ordered `[restricted, full]`. `direct` counts exact paths. `matched` also includes one initial task or workflow list (`matched-with-preflight`) or an extra read on the monitor-start wake (`matched-with-wake-inspection`). `recovered` records a rejected dashboard launch followed by a successful retry and correct decision. Recovery exits nonzero. Median time includes terminal startup and fixture waits, not teardown. Token totals are provider-reported; missing values are `null`.
+For two contextual comparisons with the order reversed on the second run (24 sessions):
+
+```bash
+node test/e2e/interactive-monitor.mjs --compare --contextual > first.jsonl
+node test/e2e/interactive-monitor.mjs --compare --contextual --reverse > reverse.jsonl
+node test/e2e/interactive-comparison.mjs first.jsonl reverse.jsonl
+```
+
+Rows omit terminal captures, raw model text and claim IDs. The comparison rejects missing or duplicate pairs. Outcomes are ordered `[restricted, full]` or `[contextual, full]`. `direct` counts exact paths. `matched` also includes one initial task or workflow list (`matched-with-preflight`) or an extra read on the monitor-start wake (`matched-with-wake-inspection`). `recovered` records a rejected dashboard launch followed by a successful retry and correct decision. Recovery exits nonzero. Median time includes terminal startup and fixture waits, not teardown. Token totals are provider-reported; missing values are `null`.
 
 ### Prompt decisions
 

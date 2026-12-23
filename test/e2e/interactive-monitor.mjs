@@ -11,10 +11,11 @@ const model = process.env.PI_LOOP_LIVE_MODEL;
 const flags = process.argv.slice(2);
 const smoke = flags.includes("--smoke");
 const compare = flags.includes("--compare");
+const contextual = flags.includes("--contextual");
 const cases = ["declining", "rising", ...Object.keys(prompts)];
 const selected = flags.filter(arg => cases.includes(arg));
-if (flags.some(arg => ![...cases, "--smoke", "--compare", "--full", "--reverse"].includes(arg)) ||
-    (smoke && selected.some(name => name in prompts)) || (compare && flags.includes("--full")) || (flags.includes("--reverse") && !compare)) throw new Error("Choose [--compare [--reverse] | --full] [--smoke] [declining rising task workflow wake workers]. Smoke is dashboard-only.");
+if (flags.some(arg => ![...cases, "--smoke", "--compare", "--full", "--contextual", "--reverse"].includes(arg)) ||
+    (smoke && selected.some(name => name in prompts)) || ((compare || contextual) && flags.includes("--full")) || (flags.includes("--reverse") && !compare)) throw new Error("Choose [--compare [--reverse]] [--contextual | --full] [--smoke] [declining rising task workflow wake workers]. Smoke is dashboard-only.");
 if (!model) {
   console.log("SKIP: set PI_LOOP_LIVE_MODEL=provider/model. Requires pi and tmux. Provider charges apply unless --smoke.");
   process.exit(0);
@@ -169,7 +170,7 @@ setTimeout(() => {}, 150000);`);
   }
 }
 
-const baseline = "restricted";
+const baseline = contextual ? "contextual" : "restricted";
 const suite = selected.length ? selected : compare && !smoke ? cases : cases.slice(0, 2);
 for (const [index, scenario] of suite.entries()) {
   const profiles = compare ? [baseline, "full"] : [flags.includes("--full") ? "full" : baseline];
