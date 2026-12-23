@@ -30,6 +30,8 @@ export async function createNativeSession(options: {
   onRequest?: (context: TranscriptContext, workspace: string) => void;
   inference?: { modelRuntime: ModelRuntime; model: NonNullable<ReturnType<ModelRuntime["getModel"]>> };
   allowTools?: readonly string[];
+  /** Provider-facing fixture text only. When set, no tool may execute. */
+  simulatedLookups?: ReadonlyMap<string, string>;
 } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-loop-codemode-"));
   let session: AgentSession | undefined;
@@ -152,7 +154,19 @@ export async function createNativeSession(options: {
           });
           pi.on("tool_execution_start", event => { observations.start(event); });
           pi.on("tool_execution_end", event => { observations.end(event); });
+          const lookups = options.simulatedLookups;
+          if (lookups) {
+            pi.on("context", event => ({
+              messages: event.messages.map(message => {
+                if (message.role !== "toolResult" || !message.isError) return message;
+                const text = lookups.get(message.toolCallId);
+                if (!text) return message;
+                return { ...message, isError: false, content: [{ type: "text" as const, text }] };
+              }),
+            }));
+          }
           pi.on("tool_call", (event) => {
+            if (lookups) return { block: true, reason: "Simulation only; execution disabled", terminate: !lookups.has(event.toolCallId) };
             if (observations.hasFailures()) return { block: true, reason: "Incomplete fixture execution evidence" };
             calls.push(event.toolName);
             if (event.toolName === options.block || (options.allowTools && !options.allowTools.includes(event.toolName))) {

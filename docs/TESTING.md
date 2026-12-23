@@ -202,6 +202,85 @@ runs 18 sessions. Without its model variable it reports `SKIP`, not a pass.
 See [controller routing evaluation](./CONTROLLER_ROUTING_EVAL.md) for inventories,
 observation boundaries, judgment rules and artifact paths.
 
+### Interactive Pi trials
+
+Requires the Pi CLI, Node and tmux on `PATH`.
+
+```bash
+export PI_LOOP_LIVE_MODEL=deepseek/deepseek-flash
+npm run test:e2e:interactive -- --smoke
+npm run test:e2e:interactive
+```
+
+Use an exact configured `provider/model` ID, without a thinking suffix. `--smoke` starts the fixture directly and checks rendering without asking a model. The live run uses Pi credentials and incurs provider charges. `--offline` disables startup network operations, not inference.
+
+Each case opens a fresh Pi terminal in a private tmux server. The adapter loads the built extension. Built-in tools, MCP, extension discovery and project context are disabled. Only the worker case uses a file-backed session, under the temporary workspace. The adapter rejects unrelated mutations, substitutes fixed fixture arguments for executable inputs and passes task claim IDs to the native store. No generated shell text runs.
+
+The default run covers the two dashboard cases with three tools. `--full` exposes all 21 pi-loop tools. `--compare` runs each case in both inventories, alternating which runs first. The execution boundaries stay the same. Pass case names to select a subset, for example `npm run test:e2e:interactive -- --compare task workflow`. `--compare --smoke` only checks dashboard rendering.
+
+| Case | Restricted tools | Evidence |
+| --- | ---: | --- |
+| `declining`, `rising` | 3 | Create, inspect and conditionally stop a live producer |
+| `task` | 4 | Read a seeded standalone task, claim, renew and complete with the returned ID |
+| `workflow` | 2 | Claim an unowned embedded phase and transition to a completed, deleted workflow |
+| `wake` | 2 | Release a child after initial settlement, observe a real completion wake, inspect output and return the receipt |
+| `workers` | 2 | Dispatch two items, inspect the completed batch on a second input and verify both stored results |
+
+`--contextual` replaces the restricted inventory with a test-only selection from the opening prompt. A single keyword family exposes that family's tools, plus `LoopList` for workflows. Unrecognized or mixed prompts and workflow waits or commands keep all 21 tools. The inventory stays fixed through follow-ups and wakes. This does not change Pi's production tools or test switching families mid-session.
+
+The worker provider answers protocol-v2 RPC with scripted completions. Dispatch, persistence and inspection run in pi-loop. No subagent model runs. The dashboard cases use three real monitor tools.
+
+The first prompt starts the producer. The harness opens `/loop monitor 1`, checks the chart and controls at 128×36 and 52×17, then closes the dashboard. The second prompt asks for one inspection and a conditional stop. The model receives actual tool output, not terminal pixels. The harness checks the tool sequence, dashboard status, producer PID and teardown. Both cases use the same prompts.
+
+- `10 → 30 → 22`: stop monitor #1.
+- `10 → 22 → 30`: reply `30` and leave it running until teardown.
+
+For a six-pair comparison, save stdout from the runner after building. Keep one file per model and attempt. A failed case exits nonzero after the suite; retain those rows.
+
+```bash
+npm run build
+node test/e2e/interactive-monitor.mjs --compare > trials.jsonl
+node test/e2e/interactive-comparison.mjs trials.jsonl
+```
+
+For two contextual comparisons with the order reversed on the second run (24 sessions):
+
+```bash
+node test/e2e/interactive-monitor.mjs --compare --contextual > first.jsonl
+node test/e2e/interactive-monitor.mjs --compare --contextual --reverse > reverse.jsonl
+node test/e2e/interactive-comparison.mjs first.jsonl reverse.jsonl
+```
+
+Rows omit terminal captures, raw model text and claim IDs. The comparison rejects missing or duplicate pairs. Outcomes are ordered `[restricted, full]` or `[contextual, full]`. `direct` counts exact paths. `matched` also includes one initial task or workflow list (`matched-with-preflight`) or an extra read on the monitor-start wake (`matched-with-wake-inspection`). `recovered` records a rejected dashboard launch followed by a successful retry and correct decision. Recovery exits nonzero. Median time includes terminal startup and fixture waits, not teardown. Token totals are provider-reported; missing values are `null`.
+
+### Prompt decisions
+
+```bash
+PI_LOOP_MONITOR_EVAL_MODEL=deepseek/deepseek-flash \
+  npm run --silent test:e2e:prompts -- --followup --use-pi-provider > trials.jsonl
+```
+
+Use `openai-codex/gpt-5.6-sol` or `google/gemini-helium` for the same fixtures. Provider charges apply. `--use-pi-provider` opts into Pi credentials and its cached catalog. Otherwise the runner uses memory credentials and provider environment variables. No model variable means `SKIP`.
+
+Choose one suite. Add `--compact` to evaluate compact tool context.
+
+| Flag | Sessions | Decision measured |
+| --- | ---: | --- |
+| none | 9 | Monitor selection, trend binding, exit-only control |
+| `--transfer` | 12 | Profiling, ingestion, deployment, workflow wait |
+| `--surface` | 21 | One tool and argument contract per registered full-profile tool |
+| `--wakes` | 7 | First choice after replaying runtime-generated notifications as prompts |
+| `--followup` | 8 | Up to three assistant responses, with synthetic inspection results |
+| `--journey` | 10 | Ordered proposals across 21 tools, including two chart-dependent decisions |
+
+`--journey` supplies synthetic results for each accepted step. One initial list operation is allowed before scheduling, backlog creation, workflow creation or revision. Each trial stops at the first mismatch, batch or missing action. `matchedSteps` excludes that optional preflight. At most five assistant responses are needed.
+
+The `trend` and `rising` trials use the same prompt. A literal view must render the requested series alone in the compact and expanded renderers. The model sees the compact chart only after `MonitorList`. A drop requires `MonitorStop` with the returned ID. A rising series requires a bare latest value and no tool call. This tests text rendering, not terminal layout or real process execution.
+
+All execution is blocked. Follow-up trials continue only for fully recognized batches of up to three inspections. Unknown commands and mixed batches stop the trial. A match means a proposed call, not a completed operation. A chart candidate requires a recognized literal declaration that binds to two fixture samples. Inspect-first results are not failures by themselves.
+
+Compare JSONL rows by scenario, attempt and prompt hash. Check observed model, contract hash and context before comparing latency or token counts. The summary on stderr uses nearest-rank median and p90. `npm run profile:monitor` measures parsing and chart layout without a provider.
+
 Subagent orchestration scenario:
 
 ```bash
