@@ -5,7 +5,7 @@ import { atMaxFires, type LoopReducerEffect, type LoopReducerEvent, type LoopRed
 import { applyOrchestrationEvent, hasUnconfirmedDispatches, normalizeOrchestrationStops, type OrchestrationEvent, validateOrchestrationDefinition, validatePersistedOrchestration } from "./orchestration-reducer.js";
 import { ReducerBackedStore } from "./reducer-backed-store.js";
 import { getSqliteTransactionDb, SqliteStorageBackend } from "./sqlite-storage-backend.js";
-import type { DynamicLoopState, LoopDeletionTombstone, LoopDeletionTombstoneInput, LoopEntry, LoopExpiryDisposition, LoopExpiryReason, LoopFireOrigin, LoopPauseKind, LoopPauseRecord, LoopStoreData, OrchestrationActor, OrchestrationDefinitionInput, Trigger, WorkflowDefinition, WorkflowMonitorReceipt, WorkflowMonitorReceiptQuery, WorkflowMonitorSettlement, WorkflowMonitorTerminalObservation, WorkflowMonitorWait, WorkflowRevisionFailure, WorkflowRunState, WorkflowRuntimeActor, WorkflowTerminalStatus } from "./types.js";
+import type { DynamicLoopState, LoopDeletionTombstone, LoopDeletionTombstoneInput, LoopEntry, LoopExpiryDisposition, LoopExpiryReason, LoopFireOrigin, LoopPauseKind, LoopPauseRecord, LoopStoreData, MonitorWakeContext, OrchestrationActor, OrchestrationDefinitionInput, Trigger, WorkflowDefinition, WorkflowMonitorReceipt, WorkflowMonitorReceiptQuery, WorkflowMonitorSettlement, WorkflowMonitorTerminalObservation, WorkflowMonitorWait, WorkflowRevisionFailure, WorkflowRunState, WorkflowRuntimeActor, WorkflowTerminalStatus } from "./types.js";
 import { validateWorkflowDefinition } from "./workflow-definition.js";
 import {
   deleteWorkflowMonitorReceiptsForScope,
@@ -230,7 +230,7 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
     );
   }
 
-  create(trigger: Trigger, prompt: string, opts: { recurring: boolean; autoTask?: boolean; taskBacklog?: boolean; readOnly?: boolean; maxFires?: number; expiresIn?: string; dynamic?: Partial<DynamicLoopState>; workflow?: WorkflowDefinition; parentTaskId?: string; actor?: WorkflowRuntimeActor; orchestration?: { definition: OrchestrationDefinitionInput; owner: OrchestrationActor } }): LoopEntry {
+  create(trigger: Trigger, prompt: string, opts: { recurring: boolean; autoTask?: boolean; taskBacklog?: boolean; readOnly?: boolean; maxFires?: number; expiresIn?: string; dynamic?: Partial<DynamicLoopState>; workflow?: WorkflowDefinition; parentTaskId?: string; actor?: WorkflowRuntimeActor; orchestration?: { definition: OrchestrationDefinitionInput; owner: OrchestrationActor }; monitor?: MonitorWakeContext }): LoopEntry {
     return this.withLock(() => {
       // The limit bounds controllers that can still act; a finished batch never dispatches or wakes again.
       let finished = 0;
@@ -271,6 +271,7 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
           parentTaskId: opts.parentTaskId,
           actor: opts.actor,
           orchestration: opts.orchestration,
+          monitor: opts.monitor,
           expiresAt,
         },
       });

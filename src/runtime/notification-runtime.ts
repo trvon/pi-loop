@@ -336,6 +336,12 @@ export function createNotificationRuntime(options: NotificationRuntimeOptions): 
         isStaleEvent
           ? "Event and hybrid subscriptions do not resume across sessions."
           : `Expiry boundary: ${new Date(data.expiresAt).toISOString()}`,
+        ...(isStaleEvent && data.monitor
+          ? [
+            `Monitored command (monitor #${data.monitor.monitorId}): ${data.monitor.command}${data.monitor.description ? ` — ${data.monitor.description}` : ""}`,
+            "The monitor process and its output buffer belonged to the previous runtime and are not available after recovery.",
+          ]
+          : []),
         "Recreate it explicitly if this controller is still required; retirement does not imply consent to renew indefinitely.",
       ].join("\n"),
     };
