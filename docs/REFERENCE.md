@@ -142,7 +142,7 @@ Wake delivery is idle-driven. A due timer or event mutates loop state, emits `lo
 
 Immediately before a buffered workflow wake is sent, the runtime re-reads `LoopStore`. It requires the controller status, state, transition sequence, and execution ID to match the queued snapshot. Compatible definition revisions refresh the message from current state. Deleted, transitioned, paused, or reissued work is dropped, even within the same session generation.
 
-Retirement follows the same generation-fenced notification path after the store mutation. It emits a typed `loops:expired` payload whose reason distinguishes `expires_at` from `resume_event_stale`. Pending fire and retirement notifications are memory-only. They are not a durable event ledger across process death.
+Retirement follows the same generation-fenced notification path after the store mutation. It emits a typed `loops:expired` payload whose reason distinguishes `expires_at` from `resume_event_stale`. Pending fire and retirement notifications are memory-only. They are not a durable event ledger across process death. One-shot monitor wake loops (`monitor:done` / `monitor:timeout`) persist a bounded `monitor` context (monitor id, command, optional description) so a stale retirement notice names the monitored command after the process-local monitor is gone.
 
 ## Subagent orchestration model
 

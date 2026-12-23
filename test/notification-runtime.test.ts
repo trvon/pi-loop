@@ -328,6 +328,34 @@ describe("notification runtime session boundary", () => {
     expect(sentMessages[0].message.content).toContain("retired during session recovery and was deleted");
     expect(sentMessages[0].message.content).toContain("Event and hybrid subscriptions do not resume across sessions");
     expect(sentMessages[0].message.content).not.toContain("Expiry boundary");
+    expect(sentMessages[0].message.content).not.toContain("Monitored command");
+  });
+
+  it("names the monitored command in a stale monitor wake retirement notice", async () => {
+    const { pi, sentMessages } = createMockPi();
+    const runtime = createNotificationRuntime({
+      pi,
+      hasPendingTasks: vi.fn(async () => 0),
+      cleanDoneTasks: vi.fn(async () => {}),
+      getHasPendingMessages: () => false,
+    });
+
+    await runtime.queueOrDeliverLoopExpired({
+      loopId: "2",
+      prompt: "Analyze the sampling output",
+      trigger: { type: "event", source: "monitor:done", filter: JSON.stringify({ monitorId: "1" }) },
+      monitor: { monitorId: "1", command: "node /tmp/sample.mjs", description: "Sampling run" },
+      recurring: false,
+      createdAt: 100,
+      expiresAt: 10_000,
+      expiredAt: 201,
+      disposition: "deleted",
+      source: "session_recovery",
+      reason: "resume_event_stale",
+    });
+
+    expect(sentMessages[0].message.content).toContain("Monitored command (monitor #1): node /tmp/sample.mjs — Sampling run");
+    expect(sentMessages[0].message.content).toContain("belonged to the previous runtime");
   });
 
   it("drops an expiry notification from a stale session generation", async () => {
