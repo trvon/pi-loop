@@ -1,7 +1,30 @@
 import { expect, it } from "vitest";
+import { scenarios, transferScenarios } from "../benchmarks/monitor-choice.ts";
 import { promptCases } from "../benchmarks/prompt-surface.ts";
-import { controllerArgs, controllerVerdict, inventory } from "./e2e/interactive-cases.mjs";
+import { wakeCases } from "../benchmarks/prompt-wakes.ts";
+import { contextualInventory, controllerArgs, controllerVerdict, inventory } from "./e2e/interactive-cases.mjs";
 import { compare } from "./e2e/interactive-comparison.mjs";
+
+it("selects a family from the opening text alone and keeps all tools on ambiguous requests", () => {
+  const full = inventory("task", "full");
+  expect(contextualInventory("Start a background job")).toEqual(full.filter(name => name.startsWith("Monitor")));
+  expect(contextualInventory("Verify workflow #5")).toContain("LoopList");
+  expect(contextualInventory("Claim standalone task #8")).toContain("TaskHeartbeat");
+  for (const prompt of ["", "Keep going", "Monitor a workflow", "Run workers on the backlog", "multitask"]) {
+    expect(contextualInventory(prompt)).toEqual(full);
+  }
+  for (const fixture of promptCases) expect(contextualInventory(fixture.prompt)).toContain(fixture.expected);
+  for (const name of ["declining", "rising", "task", "workflow", "wake", "workers"]) {
+    expect(inventory(name, "contextual")).toEqual(expect.arrayContaining(inventory(name, "restricted")));
+    expect(inventory(name, "contextual").length).toBeLessThan(full.length);
+  }
+});
+
+it("keeps the expected next tool visible for wake and transfer prompts including workflow waits", async () => {
+  for (const fixture of await wakeCases()) expect(contextualInventory(fixture.prompt), fixture.id).toContain(fixture.expected);
+  for (const fixture of [...scenarios, ...transferScenarios]) expect(contextualInventory(fixture.prompt), fixture.id).toContain("MonitorCreate");
+  expect(contextualInventory("Workflow #4 must wait for the build command to finish.")).toHaveLength(21);
+});
 
 it("requires all paired live rows, keeping failures and extra inspections distinct", () => {
   const rows = ["declining", "rising", "task", "workflow", "wake", "workers"].flatMap(scenario =>
@@ -10,6 +33,9 @@ it("requires all paired live rows, keeping failures and extra inspections distin
   rows[0].outcome = "recovered";
   rows[1].outcome = "matched-with-wake-inspection";
   expect(compare(rows)).toMatchObject({ restricted: { matched: 5, direct: 5, input: null }, full: { matched: 6, direct: 5 } });
+  const contextual = rows.map(row => row.profile === "full" ? row : { ...row, profile: "contextual", tools: inventory(row.scenario, "contextual").length });
+  expect(compare(contextual)).toMatchObject({ contextual: { matched: 5 }, full: { matched: 6 } });
+  expect(() => compare([rows[0], ...contextual.slice(1)])).toThrow();
   expect(() => compare(rows.slice(1))).toThrow();
   for (const replacement of [rows[1], { ...rows[0], model: "different" }, { ...rows[0], tools: 21 }, { ...rows[0], smoke: true }]) {
     expect(() => compare([replacement, ...rows.slice(1)])).toThrow();

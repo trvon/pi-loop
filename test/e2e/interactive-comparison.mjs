@@ -21,7 +21,7 @@ function summarize(rows) {
 export function compare(rows) {
   const model = rows[0]?.model;
   if (!model || rows.length !== cases.length * 2) throw new Error("Expected six complete pairs");
-  const baseline = "restricted";
+  const baseline = rows.some(row => row.profile === "contextual") ? "contextual" : "restricted";
   const byKey = new Map();
   for (const row of rows) {
     const key = `${row.scenario}/${row.profile}`;
