@@ -2,14 +2,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { LoopEntry, MonitorEntry, MonitorProgress, MonitorWakeContext, Trigger, WorkflowMonitorWait, WorkflowRuntimeActor } from "../types.js";
 import { renderToolCall, renderToolResult, toolArg } from "../ui/tool-renderer.js";
+import { renderView } from "../ui/view-renderer.js";
 import { displayRows, textResult } from "./tool-result.js";
-
-interface MonitorManagerLike {
-  list(): MonitorEntry[];
-  create(command: string, description?: string, timeout?: number): MonitorEntry;
-  stop(id: string): Promise<boolean>;
-  updateProgress(id: string, progress: Omit<MonitorProgress, "source" | "updatedAt">): MonitorEntry | undefined;
-}
 
 interface LoopStoreLike {
   get(id: string): LoopEntry | undefined;
@@ -41,7 +35,7 @@ export interface MonitorToolsOptions {
   pi: ExtensionAPI;
   registerTool?: ExtensionAPI["registerTool"];
   getStore: () => LoopStoreLike;
-  getMonitorManager: () => MonitorManagerLike;
+  getMonitorManager: () => import("../monitor/index.js").MonitorControls;
   getTriggerSystem: () => TriggerSystemLike;
   getActor: () => WorkflowRuntimeActor | undefined;
   updateWidget: () => void;
@@ -99,7 +93,7 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
 
   registerTool({ name: "MonitorCreate", label: "MonitorCreate",
   renderCall: renderToolCall("Monitor", (args) => `start · ${String(toolArg(args, "description") ?? toolArg(args, "command") ?? "background command").slice(0, 56)}`),
-  renderResult: renderToolResult, description: `Run a long command in the background while the agent continues. Use MonitorList for status/output; do not poll with shell sleep loops.\n\nThe timeout measures inactivity, not total runtime: output or structured progress renews it. Stale-monitor wakes require an unexpired callback. Pass onDone for a completion wake, or workflowId to pause a workflow until terminal. Commands may emit JSONL progress as {"progress":{...}}; otherwise use MonitorUpdate.`, promptGuidelines: ["Use MonitorCreate for builds, CI checks, experiments, and other commands that need not block the turn.", "Use onDone for terminal wakes; timeout alerts require an unexpired callback.", "For an active workflow, use workflowId instead of onDone and await its completion wake."], parameters: Type.Object({
+  renderResult: renderToolResult, description: `Start a background command. For live trends from JSONL {"metrics":{"loss":0.4}}, prepend a chart in command: echo '{"view":{"components":[{"type":"line","bind":"loss"}]}}'; ./run (use the actual metric key and executable). Types: line, bar, value, progress (set total). Use {"progress":{...}} or MonitorUpdate for progress. Output or progress renews inactivity timeout. MonitorList for status; no polling.`, promptGuidelines: ["For a complete, safe background command call MonitorCreate first, not ls or file. Trends: prepend a view bound to the exact metric key. Exit only: command unchanged.", "Use onDone for terminal wakes; timeout alerts require an unexpired callback.", "For an active workflow, use workflowId instead of onDone and await its completion wake."], parameters: Type.Object({
     command: Type.String({ description: "Shell command to run in background" }),
     description: Type.Optional(Type.String({ description: "Human-readable description" })),
     timeout: Type.Optional(Type.Number({ description: "Stop after N ms without output or progress (default: 300000, 0 = disabled)", default: 300000, minimum: 0 })),
@@ -288,6 +282,7 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
         if (activity) line += ` · ${activity}`;
         lines.push(line);
 
+        if (m.view) lines.push(...renderView(m.view, 32).map(row => `  ${row}`));
         if (m.outputBuffer.length > 0) {
           const tail = m.outputBuffer.slice(-5);
           for (const out of tail) {

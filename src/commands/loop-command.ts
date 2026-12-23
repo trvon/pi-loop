@@ -5,11 +5,13 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { formatTrigger } from "../loop-format.js";
 import { isValidCronExpression, parseInterval } from "../loop-parse.js";
+import type { MonitorDashboard } from "../monitor/index.js";
 import type { LoopStorageScope } from "../runtime/scope.js";
 import type { OrchestrationCancellation } from "../runtime/subagent-orchestration-runtime.js";
 import type { DynamicLoopState, LoopEntry, Trigger } from "../types.js";
 import { cardGlyphs, type GlyphTier, getGlyphTier, parseGlyphTier, setGlyphTier } from "../ui/card-style.js";
 import { canResumeFromInspection, formatLoopLifecycle } from "../ui/lifecycle-presentation.js";
+import { showMonitors } from "../ui/monitor-panel.js";
 import { formatOrchestrationInspection, orchestrationCancellationMessage, orchestrationProgressLabel, orchestrationStatusLabel } from "../ui/orchestration-presentation.js";
 import type { ProgressPanelMode } from "../ui/progress-panel-overlay.js";
 import { formatWorkflowInspection, workflowActivityLabel } from "../ui/workflow-presentation.js";
@@ -38,6 +40,7 @@ interface TriggerSystemLike {
 
 export interface LoopCommandOptions {
   pi: ExtensionAPI;
+  monitors?: MonitorDashboard;
   getStore: () => LoopStoreLike;
   getTriggerSystem: () => TriggerSystemLike;
   getStorageScope?: () => LoopStorageScope;
@@ -272,9 +275,14 @@ export function registerLoopCommand(options: LoopCommandOptions): void {
   }
 
   pi.registerCommand("loop", {
-    description: "Create a loop, toggle the side panel with `panel [on|off]`, or pick card glyphs with `glyphs [nerd|unicode|ascii]`. Prefix with --expires-in <duration> to override its lifetime; then use [interval] [prompt], event <source> <prompt>, or <goal> for a dynamic goal loop.",
+    description: "Create a loop, inspect `monitor [id]`, toggle the side panel with `panel [on|off]`, or pick card glyphs with `glyphs [nerd|unicode|ascii]`. Prefix with --expires-in <duration> to override its lifetime; then use [interval] [prompt], event <source> <prompt>, or <goal> for a dynamic goal loop.",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const ui = ctx.ui;
+      const monitor = /^monitor(?:\s+#?(\d+))?$/.exec(args.trim());
+      if (monitor) {
+        if (!options.monitors || !ctx.hasUI) return ui.notify("Monitor dashboard requires an interactive session.", "warning");
+        return showMonitors(ui, options.monitors, monitor[1]);
+      }
       const expiry = extractExpiryOverride(args);
       if (expiry.error) {
         ui.notify(expiry.error, "error");

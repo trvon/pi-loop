@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -307,11 +307,15 @@ describe("progress panel invariants", () => {
     expect(JSON.stringify(input)).toBe(before);
   });
 
-  it("does not write, claim, or change file-backed stores when synced and rendered", () => {
+  it.each(["json", "sqlite"])("does not write, claim, or change file-backed stores when synced and rendered (%s)", (backend) => {
     const dir = mkdtempSync(join(tmpdir(), "pi-loop-panel-"));
+    const opened: Array<{ dispose(): void }> = [];
+    vi.stubEnv("PI_LOOP_STORAGE", backend);
     try {
       const store = new LoopStore(join(dir, "loops.json"));
+      opened.push(store);
       const tasks = new TaskStore(join(dir, "tasks.json"));
+      opened.push(tasks);
       store.create({ type: "dynamic" }, "Ship", {
         recurring: true,
         workflow: {
@@ -324,7 +328,12 @@ describe("progress panel invariants", () => {
         },
       });
       tasks.create("standalone", "desc");
-      const snapshot = () => [readFileSync(join(dir, "loops.json"), "utf8"), readFileSync(join(dir, "tasks.json"), "utf8")];
+      // WAL contains committed changes; SQLite shared-memory reader marks are not data.
+      const snapshot = () => {
+        const files = readdirSync(dir).filter(name => !name.endsWith("-shm")).sort();
+        expect(files).toEqual(expect.arrayContaining([`loops.${backend}`, `tasks.${backend}`]));
+        return files.map(name => [name, readFileSync(join(dir, name))]);
+      };
       const before = snapshot();
       const { ui, mounts } = createOverlayUi();
       const widget = new LoopWidget(store, { list: () => [] } as any);
@@ -340,6 +349,8 @@ describe("progress panel invariants", () => {
       expect(rendered.join("\n")).toContain("#1 standalone");
       expect(snapshot()).toEqual(before);
     } finally {
+      vi.unstubAllEnvs();
+      for (const store of opened) store.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -482,6 +493,26 @@ describe("progress panel overlay lifecycle", () => {
 
 describe("progress panel monitors (issue #181)", () => {
   const text = (lines: ReturnType<typeof layoutProgressPanel>) => lines.map(panelLineText);
+
+  it("nests live charts only under the exact task/workflow wait that attached them", () => {
+    const wf = panelWorkflow({ waitingMonitor: "7" });
+    wf.workflow!.parentTaskId = "5";
+    const wait = wf.workflow!.waitingMonitor!;
+    const monitor = {
+      ...panelMonitor("7", { description: "standalone", lastOutputAt: PANEL_NOW }),
+      workflowLink: { workflowId: wf.id, ...wait },
+      view: { title: "Trial", components: [{ type: "line" as const, bind: "loss", label: "Loss", unit: "", samples: [{ at: PANEL_NOW, value: 3 }] }] },
+    };
+    const input = { loops: [wf], tasks: [panelTask("5", "in_progress", "Benchmark")], monitors: [monitor], now: PANEL_NOW };
+    const render = () => text(layoutProgressPanel(input, 48, 24)).join("\n");
+    const nested = render();
+    expect(nested).toMatch(/Benchmark[\s\S]+waiting monitor #7[^\n]*\n +Loss 3/);
+    expect(nested.match(/Loss 3/g)).toHaveLength(1);
+    expect(nested).not.toContain("Trial");
+    monitor.workflowLink.transitionSeq++;
+    expect(render()).toContain("Trial");
+    expect(render()).not.toMatch(/waiting monitor #7[^\n]*\n +Loss/);
+  });
 
   it("shows running monitors with id, elapsed time, label, and last output line", () => {
     const lines = text(layoutProgressPanel({

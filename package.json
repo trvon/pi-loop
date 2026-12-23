@@ -75,6 +75,7 @@
     "test:e2e:backlog": "npm run build && node test/e2e/backlog-action-first.mjs",
     "test:e2e:routing": "npm run build && node test/e2e/controller-routing-conformance.mjs",
     "test:e2e:routing:native": "node --import tsx benchmarks/evaluate-native-routing.mjs",
+    "profile:monitor": "node --import tsx benchmarks/profile-monitor.ts",
     "test:e2e:orchestration": "npm run build && node test/e2e/orchestration-conformance.mjs",
     "test:e2e:orchestration:v1": "node --import tsx test/e2e/orchestration-v1-live.mts",
     "test:e2e:orchestration:v2": "node --import tsx test/e2e/orchestration-v2-live.mts",

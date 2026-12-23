@@ -693,6 +693,8 @@ export default function (pi: ExtensionAPI) {
   }
 
   function handleWorkflowMonitorWait(entry: LoopEntry): void {
+    const wait = entry.workflow?.waitingMonitor;
+    if (wait) monitorManager.linkWorkflow({ ...wait, workflowId: entry.id });
     monitorOnDoneRuntime.registerWorkflowWait(entry);
   }
 
@@ -712,6 +714,7 @@ export default function (pi: ExtensionAPI) {
 
   registerLoopCommand({
     pi,
+    monitors: monitorManager,
     getStore: () => store,
     getTriggerSystem: () => triggerSystem,
     getStorageScope: () => resolveLoopStorageScope(getScopeOptions(), _sessionId),

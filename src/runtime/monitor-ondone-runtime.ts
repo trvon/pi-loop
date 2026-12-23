@@ -4,11 +4,11 @@ import {
   type ReducerEvent,
   type ReducerHandler,
 } from "../coordinator.js";
+import type { MonitorObserver } from "../monitor/index.js";
 import {
   type MonitorCompletionEvent,
   reduceMonitorCompletionEvent,
 } from "../monitor-completion-coordinator.js";
-import type { MonitorManager } from "../monitor-manager.js";
 import type {
   LoopEntry,
   MonitorEntry,
@@ -19,7 +19,7 @@ import type {
 import { isWorkflowMonitorTerminalStatus } from "../workflow-monitor-receipts.js";
 
 export interface MonitorOnDoneRuntimeOptions {
-  monitorManager: MonitorManager;
+  monitorManager: MonitorObserver;
   getLoop: (id: string) => LoopEntry | undefined;
   deleteLoop: (id: string) => void;
   expireLoop: (id: string, now: number) => boolean;

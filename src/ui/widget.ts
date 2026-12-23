@@ -1,10 +1,11 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import type { MonitorManager } from "../monitor-manager.js";
+import type { MonitorListing } from "../monitor/index.js";
 import type { LoopStore } from "../store.js";
 import type { TaskEntry } from "../task-types.js";
 import type { LoopEntry } from "../types.js";
 import { isOrchestrationInProgress, orchestrationWidgetSummary } from "./orchestration-presentation.js";
 import { type ProgressPanelMode, ProgressPanelOverlay } from "./progress-panel-overlay.js";
+import { chart, summary } from "./view-renderer.js";
 import { deriveWorkflowActivity, formatCompactWorkflowDuration } from "./workflow-presentation.js";
 
 const MONITOR_REFRESH_MS = 60_000;
@@ -26,7 +27,7 @@ export class LoopWidget {
 
   constructor(
     private store: LoopStore,
-    private monitorManager: MonitorManager,
+    private monitorManager: MonitorListing,
     panelMode: ProgressPanelMode = "auto",
   ) {
     this.panel = new ProgressPanelOverlay(panelMode);
@@ -102,6 +103,8 @@ export class LoopWidget {
     if (monitors.length === 1 && monitor) {
       const activity = formatMonitorActivity(monitor);
       if (activity) line += ` | ${activity}`;
+      const component = monitor.view?.components[0];
+      if (component) line += ` | ${summary(component)} ${chart(component, 10).join("")}`;
     }
     const workflow = workflows.length === 1 ? workflows[0] : undefined;
     const tasks = this.taskListProvider?.() ?? [];

@@ -2,6 +2,7 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { MonitorService } from "./monitor/index.js";
 import {
   type MonitorReducerEvent,
   type MonitorReducerState,
@@ -28,11 +29,30 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
 // still holds the inherited stdio pipes open.
 export { EXIT_CLOSE_GRACE_MS } from "./process-tree.js";
 
-export class MonitorManager {
+export class MonitorManager implements MonitorService {
   private processes = new Map<string, MonitorProcess>();
   private pruneTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private nextId = 1;
   private onChange: (() => void) | undefined;
+  private readonly dashboards = new Set<{ refresh(): void; close(): void }>();
+
+  subscribe(refresh: () => void, close: () => void): () => void {
+    const dashboard = { refresh, close };
+    if (this.shuttingDown) close();
+    else this.dashboards.add(dashboard);
+    return () => this.dashboards.delete(dashboard);
+  }
+
+  private updateDashboards(action: "refresh" | "close"): void {
+    for (const dashboard of [...this.dashboards]) {
+      try {
+        dashboard[action]();
+      } catch {
+        // A detached UI must not interrupt process settlement or session teardown.
+        this.dashboards.delete(dashboard);
+      }
+    }
+  }
   private spawnFn: SpawnFn;
   private platform: NodeJS.Platform;
   private taskkillSpawn: SpawnFn;
@@ -94,6 +114,7 @@ export class MonitorManager {
   private notifyChange(): void {
     if (this.shuttingDown) return;
     try {
+      this.updateDashboards("refresh");
       this.onChange?.();
     } catch (error) {
       if (!isStaleExtensionContextError(error)) throw error;
@@ -365,9 +386,14 @@ export class MonitorManager {
     return bp?.entry;
   }
 
+  linkWorkflow(link: NonNullable<MonitorEntry["workflowLink"]>): void {
+    const process = this.processes.get(link.monitorId);
+    if (process?.entry.status === "running" && !this.shuttingDown) process.workflowLink = Object.freeze({ ...link });
+  }
+
   list(): MonitorEntry[] {
     return Array.from(this.processes.values())
-      .map(bp => ({ ...bp.entry, lastActivityAt: bp.lastActivityAt }))
+      .map(bp => ({ ...bp.entry, lastActivityAt: bp.lastActivityAt, workflowLink: bp.workflowLink }))
       .sort((a, b) => Number(a.id) - Number(b.id));
   }
 
@@ -375,6 +401,8 @@ export class MonitorManager {
     if (this.shutdownPromise) return this.shutdownPromise;
 
     this.shuttingDown = true;
+    this.updateDashboards("close");
+    this.dashboards.clear();
     for (const timer of this.pruneTimers.values()) clearTimeout(timer);
     this.pruneTimers.clear();
     const processes = Array.from(this.processes.values());
@@ -536,6 +564,7 @@ export class MonitorManager {
     else bp.outputBuckets.push({ second, count: lines.length });
     bp.outputBuckets = bp.outputBuckets.filter(candidate => candidate.second > second - OUTPUT_RATE_WINDOW_MS / 1000);
     const ratePerMinute = bp.outputBuckets.reduce((total, candidate) => total + candidate.count, 0);
+    const previousView = bp.entry.view;
     this.applyReducerEvent({
       type: "MONITOR_OUTPUT",
       at: now,
@@ -544,6 +573,7 @@ export class MonitorManager {
       entityId: id,
       payload: { id, lines, ratePerMinute },
     });
+    if (bp.entry.view !== previousView || (this.dashboards.size && !bp.entry.view)) this.scheduleProgressChange(bp);
     bp.pendingOutputLines += lines.length;
     bp.latestOutputLine = lines.at(-1);
     for (const line of lines) {
