@@ -8,18 +8,20 @@
 
 ## [0.8.9](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.8...pi-loop-v0.8.9) (2026-12-23)
 
-
 ### Features
 
-* **monitors:** name the monitored command in stale wake retirement notices ([5916bd0](https://github.com/trvon/pi-loop/commit/5916bd0ef4376f47eaeeefb21c8c7edfa6fbeb09))
-* **monitors:** name the monitored command in stale wake retirement notices ([102a209](https://github.com/trvon/pi-loop/commit/102a2091bdd07a119b366baa2f20a3676695e6ac))
-* **monitors:** render bounded live charts beside workflow and task progress ([9c46a91](https://github.com/trvon/pi-loop/commit/9c46a91ecf6c2672d5d3be4c8b919b9d7644a787))
+* Live charts now appear alongside task and workflow progress. Open `/loop monitor` and press `c` to pin a baseline, then `Tab` to compare runs. [#263](https://github.com/trvon/pi-loop/pull/263)
+* When pi-loop retires a stale monitor wake, the notice now names the command it was watching. [#262](https://github.com/trvon/pi-loop/pull/262)
 
+### Bug fixes
 
-### Bug Fixes
+* When closing a parent task, agents now get a reminder to resolve any attached workflows. [#260](https://github.com/trvon/pi-loop/pull/260)
 
-* **prompts:** direct agents to settle attached workflows when closing parent tasks ([df8d078](https://github.com/trvon/pi-loop/commit/df8d07850132b4aaa93d16dc8287fa2b959fe9de))
-* **prompts:** direct agents to settle attached workflows when closing parent tasks ([dae00ad](https://github.com/trvon/pi-loop/commit/dae00ad7acb777b818d818d3f4a7ef15088c3fa0))
+### Thanks
+
+A special shout-out to [@DuanZGit](https://github.com/DuanZGit) for making monitor notices clearer in their first contribution to pi-loop. Welcome!
+
+Thanks to everyone who used pi-loop, reported a bug, or contributed this year. Wishing you all a wonderful holiday season and a happy New Year!
 
 ## [0.8.8](https://github.com/trvon/pi-loop/compare/pi-loop-v0.8.7...pi-loop-v0.8.8) (2026-12-17)
 

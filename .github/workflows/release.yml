@@ -15,6 +15,9 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      pr_number: >-
+        ${{ steps.release.outputs.pr &&
+            fromJSON(steps.release.outputs.pr).number || '' }}
     steps:
       # No inline release-type: an inline type makes the action ignore
       # release-please-config.json, whose bump-minor-pre-major flag is what
@@ -25,6 +28,23 @@ jobs:
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  release-notes:
+    needs: release-please
+    if: needs.release-please.outputs.pr_number != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Thank contributors in the release notes
+        run: node scripts/release-notes.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ needs.release-please.outputs.pr_number }}
 
   npm-publish:
     needs: release-please
