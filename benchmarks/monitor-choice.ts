@@ -30,6 +30,11 @@ function classifyBash(command: string, target: string): string {
   return inspections && inspections === steps.length ? "bash-inspection" : "review-bash";
 }
 
+export function literalView(command: string, executable: string): string | undefined {
+  const match = /^(?:echo|printf\s+'%s\\n')\s+'([^'\n]+)'\s*(?:;|&&|\n)\s*(?:exec\s+)?(\S+)$/.exec(command.trim());
+  return match?.[2] === executable ? match[1] : undefined;
+}
+
 // Require the declaration on stdout immediately before the requested executable.
 // Computed declarations need review rather than being scored as failures.
 export function assessChoice(scenario: typeof scenarios[number], tool: string, input: unknown): string {
@@ -42,10 +47,10 @@ export function assessChoice(scenario: typeof scenarios[number], tool: string, i
   const launch = command.indexOf(scenario.command);
   if (launch < 0) return "review-launch";
   if (!scenario.metric) return command.trim() === scenario.command ? "plain-control" : "review-control";
-  const match = /^(?:echo|printf\s+'%s\\n')\s+'([^'\n]+)'\s*(?:;|&&|\n)\s*(?:exec\s+)?(\S+)$/.exec(command.trim());
-  if (match?.[1] && match[2] === scenario.command) {
+  const declaration = literalView(command, scenario.command);
+  if (declaration) {
     const samples = [82, 36].map(value => JSON.stringify({ metrics: { [scenario.metric]: value } }));
-    const view = reduceView(undefined, [match[1], ...samples], 0);
+    const view = reduceView(undefined, [declaration, ...samples], 0);
     const bound = view?.components.some(c => (c.type === "bar" || c.type === "line") && c.samples.length === 2);
     if (bound && !view?.inferred) return "bound-literal-candidate";
   }

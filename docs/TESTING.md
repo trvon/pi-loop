@@ -220,6 +220,11 @@ Choose one suite. Add `--compact` to evaluate compact tool context.
 | `--surface` | 21 | One tool and argument contract per registered full-profile tool |
 | `--wakes` | 7 | First choice after replaying runtime-generated notifications as prompts |
 | `--followup` | 8 | Up to three assistant responses, with synthetic inspection results |
+| `--journey` | 10 | Ordered proposals across 21 tools, including two chart-dependent decisions |
+
+`--journey` supplies synthetic results for each accepted step. One initial list operation is allowed before scheduling, backlog creation, workflow creation or revision. Each trial stops at the first mismatch, batch or missing action. `matchedSteps` excludes that optional preflight. At most five assistant responses are needed.
+
+The `trend` and `rising` trials use the same prompt. A literal view must render the requested series alone in the compact and expanded renderers. The model sees the compact chart only after `MonitorList`. A drop requires `MonitorStop` with the returned ID. A rising series requires a bare latest value and no tool call. This tests text rendering, not terminal layout or real process execution.
 
 All execution is blocked. Follow-up trials continue only for fully recognized batches of up to three inspections. Unknown commands and mixed batches stop the trial. A match means a proposed call, not a completed operation. A chart candidate requires a recognized literal declaration that binds to two fixture samples. Inspect-first results are not failures by themselves.
 
