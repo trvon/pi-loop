@@ -53,11 +53,13 @@
   },
   "overrides": {
     "@earendil-works/pi-coding-agent": {
-      "minimatch": "^11.0.1"
+      "minimatch": "^11.0.33"
     },
+    "@isaacs/nonrecursive-glob-match": "^1.1.15",
     "postcss": "^8.5.29",
     "semver": "^7.8.6",
-    "undici": "^8.12.3"
+    "undici": "^8.12.3",
+    "ws": "^8.23.4"
   },
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
